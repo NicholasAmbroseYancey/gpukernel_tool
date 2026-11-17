@@ -39,13 +39,35 @@ def check_multi(x, y, outputs: dict[str, torch.Tensor], source: str, *, atol=1e-
 
 
 def same_outputs(source_a: str, source_b: str, *, n: int = 1024, atol=1e-3) -> bool:
-    """Whether two sources compute the same outputs, checked in PyTorch on
-    random inputs. Catches LLM rewrites that change the math."""
-    x = torch.randn(n)
-    y = torch.randn(n)
+    """Whether two sources compute the same outputs, checked in PyTorch.
+    Catches LLM rewrites that change the math.
+
+    Checks random inputs, then the same inputs with some NaNs mixed in, so a
+    rewrite that handles NaN differently (relu(x) vs where(x > 0, x, 0)) is
+    rejected. The NaN-free check is still needed: one NaN makes a whole sum()
+    NaN, which would hide any other difference."""
     multi = is_multi_output(source_a)
     if multi != is_multi_output(source_b):
         return False
+    x = torch.randn(n)
+    y = torch.randn(n)
+    return _same_on(source_a, source_b, x, y, multi=multi, atol=atol) and _same_on(
+        source_a, source_b, *_with_nans(x, y), multi=multi, atol=atol
+    )
+
+
+def _with_nans(x, y):
+    """Copies of x and y with NaN in x only, in y only, and in both."""
+    x, y = x.clone(), y.clone()
+    nan = float("nan")
+    x[0::8] = nan
+    y[1::8] = nan
+    x[2::8] = nan
+    y[2::8] = nan
+    return x, y
+
+
+def _same_on(source_a: str, source_b: str, x, y, *, multi: bool, atol) -> bool:
     if multi:
         refs_a = reference_program(source_a, x, y)
         refs_b = reference_program(source_b, x, y)

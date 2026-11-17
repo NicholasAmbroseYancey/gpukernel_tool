@@ -148,6 +148,17 @@ class TestSameOutputs(unittest.TestCase):
     def test_different_math(self):
         self.assertFalse(same_outputs("x * y + x", "x * y"))
 
+    def test_nan_handling_must_match(self):
+        # where() picks the second branch when the condition sees NaN, so these
+        # agree on ordinary numbers and differ only where x or y is NaN.
+        self.assertFalse(same_outputs("relu(x)", "where(x > 0, x, 0)"))
+        self.assertFalse(same_outputs("max(x, y)", "where(x > y, x, y)"))
+        self.assertTrue(same_outputs("where(x > y, x, y)", "where(y < x, x, y)"))
+
+    def test_reductions_are_still_compared(self):
+        # Any NaN makes a sum() NaN, so this relies on the NaN-free check.
+        self.assertFalse(same_outputs("sum(x)", "sum(y)"))
+
     def test_output_shape_must_match(self):
         self.assertFalse(same_outputs("x * y", "sum(x * y)"))
         self.assertFalse(same_outputs("x * y", "out0 = x * y; out1 = x"))
