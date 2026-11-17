@@ -3,9 +3,9 @@
 import ast
 import unittest
 
-from compiler import compile_expression, compile_program
+from compiler import compile_expression, compile_program, is_multi_output
 from evaluator import evaluate_ast, evaluate_ir
-from ir import IRBinOp, IRCall, IRConst, IRReduce, IRVar, ast_to_ir
+from ir import IRBinOp, IRCall, IRCompare, IRConst, IRReduce, IRSelect, IRVar, ast_to_ir
 from kernel_gen import emit_triton, generate_kernel
 from parser import ParseError, parse_expression, parse_program
 
@@ -68,6 +68,50 @@ class TestParser(unittest.TestCase):
             with self.subTest(source=source), self.assertRaises(ParseError):
                 parse_expression(source)
 
+    def test_comparisons_parse(self):
+        for source in ["x > y", "x >= y", "x < y", "x <= 0", "x == y", "x != y", "x * 2 > y + 1"]:
+            with self.subTest(source=source):
+                self.assertIsInstance(parse_expression(source).body, ast.Compare)
+
+    def test_rejects_chained_comparison(self):
+        with self.assertRaises(ParseError):
+            parse_expression("x < y < 1")
+
+    def test_comparison_must_be_whole_output(self):
+        # A comparison is a boolean mask; mixing it into arithmetic is rejected.
+        for source in ["(x > y) * 2", "sin(x > y)", "(x > y) > 0", "sum(x > y)", "x + (y == 0)"]:
+            with self.subTest(source=source), self.assertRaises(ParseError):
+                parse_expression(source)
+
+    def test_equality_is_not_an_assignment(self):
+        self.assertEqual(parse_program("x == y"), [("out", "x == y")])
+        self.assertFalse(is_multi_output("x == y"))
+        self.assertEqual(parse_program("out0 = x == y; out1 = x"), [("out0", "x == y"), ("out1", "x")])
+
+    def test_where_parses(self):
+        for source in [
+            "where(x > y, x, y)",
+            "where(x > 0, x, 0)",
+            "where(x <= y, sin(x), cos(y))",
+            "where(x > 0, where(y > 0, x, y), 0) + 1",
+            "sum(where(x > 0, x, 0))",
+        ]:
+            with self.subTest(source=source):
+                parse_expression(source)
+
+    def test_where_validation(self):
+        for source in [
+            "where(x, x, y)",            # condition must be a comparison
+            "where(sin(x), x, y)",
+            "where(x > y, x)",           # exactly three arguments
+            "where(x > y, x, y, 1)",
+            "where(x > y, x > 0, y)",    # branches are numbers, not masks
+            "where(x < y < 1, x, y)",    # chained condition
+            "where(x > z, x, y)",        # condition operands are validated
+        ]:
+            with self.subTest(source=source), self.assertRaises(ParseError):
+                parse_expression(source)
+
 
 class TestIR(unittest.TestCase):
     def test_lowering(self):
@@ -84,6 +128,28 @@ class TestIR(unittest.TestCase):
     def test_nested_expression(self):
         program = ast_to_ir(parse_expression("(x + y) * (x - y)"))
         self.assertEqual(program.inputs, frozenset({"x", "y"}))
+
+    def test_comparison_lowers_to_compare_node(self):
+        program = ast_to_ir(parse_expression("x * 2 > y + 1"))
+        expected = IRCompare(
+            ">",
+            IRBinOp("*", IRVar("x"), IRConst(2.0)),
+            IRBinOp("+", IRVar("y"), IRConst(1.0)),
+        )
+        self.assertEqual(program.output, expected)
+        self.assertEqual(program.inputs, frozenset({"x", "y"}))
+        self.assertEqual(ast_to_ir(parse_expression("x <= 0")).output, IRCompare("<=", IRVar("x"), IRConst(0.0)))
+
+    def test_where_lowers_to_select_node(self):
+        program = ast_to_ir(parse_expression("where(x > y, x, y)"))
+        self.assertEqual(program.output, IRSelect(IRCompare(">", IRVar("x"), IRVar("y")), IRVar("x"), IRVar("y")))
+        self.assertEqual(program.inputs, frozenset({"x", "y"}))
+        reduced = ast_to_ir(parse_expression("sum(where(x > 0, x, 0))")).output
+        positive_part = IRSelect(IRCompare(">", IRVar("x"), IRConst(0.0)), IRVar("x"), IRConst(0.0))
+        self.assertEqual(reduced, IRReduce("sum", positive_part))
+
+    def test_where_inputs_include_condition_and_branches(self):
+        self.assertEqual(ast_to_ir(parse_expression("where(y > 0, x, 1)")).inputs, frozenset({"x", "y"}))
 
 
 class TestKernelGen(unittest.TestCase):
@@ -153,6 +219,30 @@ class TestKernelGen(unittest.TestCase):
         self.assertEqual(emit_triton(IRConst(1e20)), "1e+20")
         self.assertEqual(emit_triton(IRConst(float("inf"))), 'float("inf")')
 
+    def test_emit_comparisons(self):
+        for source, expected in [
+            ("x > y", "(x > y)"),
+            ("x <= 0", "(x <= 0.0)"),
+            ("x != y", "(x != y)"),
+            ("x * 2 > y + 1", "((x * 2.0) > (y + 1.0))"),
+        ]:
+            with self.subTest(source=source):
+                self.assertEqual(emit_triton(ast_to_ir(parse_expression(source)).output), expected)
+
+    def test_comparison_kernel_stores_mask(self):
+        code, _ = compile_expression("x >= y")
+        self.assertIn("out = (x >= y)", code)
+        self.assertIn("tl.store(out_ptr + offsets, out, mask=mask)", code)
+
+    def test_emit_where(self):
+        for source, expected in [
+            ("where(x > y, x, y)", "tl.where((x > y), x, y)"),
+            ("where(x > 0, x, 0)", "tl.where((x > 0.0), x, 0.0)"),
+            ("where(x <= y, sin(x), cos(y))", "tl.where((x <= y), tl.sin(x), tl.cos(y))"),
+        ]:
+            with self.subTest(source=source):
+                self.assertEqual(emit_triton(ast_to_ir(parse_expression(source)).output), expected)
+
 
 class TestEvaluator(unittest.TestCase):
     def test_matches_pytorch(self):
@@ -192,6 +282,44 @@ class TestEvaluator(unittest.TestCase):
                 ref = evaluate_ast(parse_expression(source), {"x": x, "y": y})
                 self.assertEqual(ref.shape, (1,))
                 self.assertTrue(torch.allclose(ref, expected.reshape(1)))
+
+    def test_comparisons_evaluate_to_float_mask(self):
+        x = torch.tensor([1.0, 2.0, float("nan"), 0.0, -0.0])
+        y = torch.tensor([1.0, 3.0, float("nan"), -0.0, 1.0])
+        for source, expected in [
+            ("x > y", x > y),
+            ("x >= y", x >= y),
+            ("x < y", x < y),
+            ("x <= y", x <= y),
+            ("x == y", x == y),
+            ("x != y", x != y),
+            ("x * 2 > y + 1", x * 2 > y + 1),
+        ]:
+            with self.subTest(source=source):
+                ref = evaluate_ast(parse_expression(source), {"x": x, "y": y})
+                # Output buffers are float, so the reference is 1.0 / 0.0, not bool.
+                self.assertEqual(ref.dtype, x.dtype)
+                self.assertTrue(torch.equal(ref, expected.to(x.dtype)))
+
+    def test_where_matches_torch_where(self):
+        x = torch.randn(256)
+        y = torch.randn(256)
+        zero = torch.zeros_like(x)
+        for source, expected in [
+            ("where(x > y, x, y)", torch.where(x > y, x, y)),
+            ("where(x > 0, x, 0)", torch.where(x > 0, x, zero)),
+            ("where(x <= y, sin(x), cos(y))", torch.where(x <= y, torch.sin(x), torch.cos(y))),
+            ("where(x <= 0, -x, x)", torch.abs(x)),
+            ("sum(where(x > 0, x, 0))", torch.relu(x).sum().reshape(1)),
+        ]:
+            with self.subTest(source=source):
+                ref = evaluate_ast(parse_expression(source), {"x": x, "y": y})
+                self.assertTrue(torch.allclose(ref, expected))
+
+    def test_where_discards_nan_from_unselected_branch(self):
+        x = torch.tensor([-1.0, 0.0, 4.0])
+        ref = evaluate_ast(parse_expression("where(x > 0, log(x), 0)"), {"x": x, "y": x})
+        self.assertTrue(torch.allclose(ref, torch.tensor([0.0, 0.0, float(torch.log(torch.tensor(4.0)))])))
 
 
 class TestCompiler(unittest.TestCase):
