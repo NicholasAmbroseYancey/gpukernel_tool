@@ -10,23 +10,25 @@ from ir import (
     IRAssignment,
     IRBinOp,
     IRCall,
+    IRCompare,
     IRConst,
     IRExpr,
     IRMultiProgram,
     IRProgram,
     IRReduce,
+    IRSelect,
     IRUnaryOp,
     IRVar,
     ast_to_ir,
 )
-from ops import TORCH_FUNCS, TORCH_REDUCTIONS
+from ops import TORCH_COMPARES, TORCH_FUNCS, TORCH_REDUCTIONS
 
 
 def evaluate_ir(program: IRProgram, env: dict[str, torch.Tensor]) -> torch.Tensor:
     missing = program.inputs - env.keys()
     if missing:
         raise ValueError(f"Missing inputs: {sorted(missing)}")
-    return _eval_expr(program.output, env)
+    return _as_output(_eval_expr(program.output, env), env)
 
 
 def evaluate_multi(program: IRMultiProgram, env: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
@@ -39,11 +41,20 @@ def evaluate_multi(program: IRMultiProgram, env: dict[str, torch.Tensor]) -> dic
         values[assignment.name] = _eval_expr(assignment.expr, values)
     for assignment in program.outputs:
         values[assignment.name] = _eval_expr(assignment.expr, values)
-    return {assignment.name: values[assignment.name] for assignment in program.outputs}
+    return {assignment.name: _as_output(values[assignment.name], env) for assignment in program.outputs}
 
 
 def evaluate_ast(tree: ast.Expression, env: dict[str, torch.Tensor]) -> torch.Tensor:
     return evaluate_ir(ast_to_ir(tree), env)
+
+
+def _as_output(value: torch.Tensor, env: dict[str, torch.Tensor]) -> torch.Tensor:
+    """A comparison output is a bool mask; the kernel stores it into a float
+    buffer as 1.0 / 0.0, so the reference does the same."""
+    if value.dtype == torch.bool:
+        sample = env["x"] if "x" in env else env["y"]
+        return value.to(sample.dtype)
+    return value
 
 
 def _eval_expr(expr: IRExpr, env: dict[str, torch.Tensor]) -> torch.Tensor:
@@ -69,6 +80,10 @@ def _eval_expr(expr: IRExpr, env: dict[str, torch.Tensor]) -> torch.Tensor:
             if op == "**":
                 return left_val ** right_val
             raise ValueError(f"Unsupported binary op: {op}")
+        case IRCompare(op=op, left=left, right=right):
+            return TORCH_COMPARES[op](_eval_expr(left, env), _eval_expr(right, env))
+        case IRSelect(cond=cond, when_true=when_true, when_false=when_false):
+            return torch.where(_eval_expr(cond, env), _eval_expr(when_true, env), _eval_expr(when_false, env))
         case IRUnaryOp(op=op, operand=operand):
             val = _eval_expr(operand, env)
             if op == "+":

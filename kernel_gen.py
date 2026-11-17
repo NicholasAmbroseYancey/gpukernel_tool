@@ -2,7 +2,20 @@
 
 import math
 
-from ir import IRAssignment, IRBinOp, IRCall, IRConst, IRExpr, IRMultiProgram, IRProgram, IRReduce, IRUnaryOp, IRVar
+from ir import (
+    IRAssignment,
+    IRBinOp,
+    IRCall,
+    IRCompare,
+    IRConst,
+    IRExpr,
+    IRMultiProgram,
+    IRProgram,
+    IRReduce,
+    IRSelect,
+    IRUnaryOp,
+    IRVar,
+)
 from ops import REDUCTION_IDENTITY, TRITON_REDUCTIONS, triton_func_call
 from triton_helpers import helpers_for
 
@@ -127,6 +140,11 @@ def emit_triton(expr: IRExpr) -> str:
                 # and make asin/acos NaN where torch's correctly rounded division isn't.
                 return f"tl.div_rn({left_s}, {right_s})"
             return f"({left_s} {op} {right_s})"
+        case IRCompare(op=op, left=left, right=right):
+            # A Triton int1 mask; tl.store casts it to the float output as 1.0 / 0.0.
+            return f"({emit_triton(left)} {op} {emit_triton(right)})"
+        case IRSelect(cond=cond, when_true=when_true, when_false=when_false):
+            return f"tl.where({emit_triton(cond)}, {emit_triton(when_true)}, {emit_triton(when_false)})"
         case IRUnaryOp(op=op, operand=operand):
             val = emit_triton(operand)
             if op == "+":
