@@ -1,10 +1,25 @@
-"""Common subexpression elimination for fused multi-output kernels."""
+"""Common subexpression elimination and dead-temp elimination for fused
+multi-output kernels."""
 
 from __future__ import annotations
 
 from collections import Counter
 
-from ir import IRExpr, IRBinOp, IRCall, IRConst, IRReduce, IRUnaryOp, IRVar, _depth
+from ir import (
+    IRBinOp,
+    IRCall,
+    IRCompare,
+    IRConst,
+    IRExpr,
+    IRMultiProgram,
+    IRReduce,
+    IRSelect,
+    IRUnaryOp,
+    IRVar,
+    _depth,
+    build_multi_program,
+    reachable_temps,
+)
 
 
 def fuse_outputs(assignments: list[tuple[str, IRExpr]]) -> tuple[list[tuple[str, IRExpr]], list[tuple[str, IRExpr]]]:
@@ -18,9 +33,13 @@ def fuse_outputs(assignments: list[tuple[str, IRExpr]]) -> tuple[list[tuple[str,
             return
         counts[expr] += 1
         match expr:
-            case IRBinOp(left=left, right=right):
+            case IRBinOp(left=left, right=right) | IRCompare(left=left, right=right):
                 count_subexprs(left)
                 count_subexprs(right)
+            case IRSelect(cond=cond, when_true=when_true, when_false=when_false):
+                count_subexprs(cond)
+                count_subexprs(when_true)
+                count_subexprs(when_false)
             case IRUnaryOp(operand=operand):
                 count_subexprs(operand)
             case IRCall(args=args):
@@ -46,6 +65,10 @@ def fuse_outputs(assignments: list[tuple[str, IRExpr]]) -> tuple[list[tuple[str,
         match expr:
             case IRBinOp(op=op, left=left, right=right):
                 return IRBinOp(op, substitute(left), substitute(right))
+            case IRCompare(op=op, left=left, right=right):
+                return IRCompare(op, substitute(left), substitute(right))
+            case IRSelect(cond=cond, when_true=when_true, when_false=when_false):
+                return IRSelect(substitute(cond), substitute(when_true), substitute(when_false))
             case IRUnaryOp(op=op, operand=operand):
                 return IRUnaryOp(op, substitute(operand))
             case IRCall(func=func, args=args):
@@ -57,3 +80,20 @@ def fuse_outputs(assignments: list[tuple[str, IRExpr]]) -> tuple[list[tuple[str,
 
     fused_outputs = [(name, substitute(expr)) for name, expr in assignments]
     return temps, fused_outputs
+
+
+def eliminate_dead_temps(program: IRMultiProgram) -> IRMultiProgram:
+    """Drop temps no output needs, directly or through other temps.
+
+    fuse_outputs can leave such temps: in sin(x * y) used twice, x * y also
+    repeats, but once sin(x * y) is a temp nothing reads the x * y temp.
+    Live temps keep their order, so each is still defined before it is used.
+    """
+    temp_exprs = {temp.name: temp.expr for temp in program.temps}
+    live = reachable_temps((output.expr for output in program.outputs), temp_exprs)
+    if len(live) == len(program.temps):
+        return program
+    return build_multi_program(
+        [(output.name, output.expr) for output in program.outputs],
+        [(temp.name, temp.expr) for temp in program.temps if temp.name in live],
+    )
