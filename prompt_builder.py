@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from ops import ALLOWED_FUNCS, FUNC_ALIASES, REDUCTIONS
+from ops import ALL_FUNC_NAMES, COMPARE_MAP, SELECT_FUNC
 from feedback import FailureFeedback
 
 
@@ -55,8 +55,13 @@ equivalent; do not try variations of it. Try a different idea instead.
 
 
 def _allowed_func_list() -> str:
-    names = sorted(ALLOWED_FUNCS | REDUCTIONS | set(FUNC_ALIASES))
-    return ", ".join(names)
+    return ", ".join(sorted(ALL_FUNC_NAMES))
+
+
+_COMPARE_RULE = (
+    f"- Comparisons ({', '.join(COMPARE_MAP.values())}) give 1.0 / 0.0 as a whole output, or pick values "
+    f"as the condition of {SELECT_FUNC}(cond, a, b) (example: {SELECT_FUNC}(x > y, x, y)); no other use"
+)
 
 
 def fix_prompt(feedback: FailureFeedback) -> str:
@@ -73,6 +78,7 @@ Rules for your fix:
 - Use only variables x, y and functions: {_allowed_func_list()}
 - Aliases ln/tg are rewritten to log/tan automatically
 - sum/max/min with one argument reduce to a single value and must be the whole output (example: sum(x * y))
+{_COMPARE_RULE}
 - If the failure is Triton-specific, prefix with TRITON: and return only the rhs
 - Do NOT return a full kernel, markdown, or explanation
 """
@@ -130,6 +136,7 @@ Rules:
 - Use only variables x, y and functions: {_allowed_func_list()}
 - Prefer mathematically equivalent rewrites that reduce redundant work
 - sum/max/min with one argument reduce to a single value and must be the whole output (example: sum(x * y))
+{_COMPARE_RULE}
 - Suggest PROGRAM (multi-output fusion) when subexpressions repeat
 - Examples: fuse x*y reused across outputs; rewrite x*(y+1) as x*y+x
 - BLOCK_SIZE should target better occupancy/memory coalescing
