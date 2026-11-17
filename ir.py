@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
-from ops import ALLOWED_VARS, BINOP_MAP, UNARYOP_MAP, is_reduction_call
+from ops import ALLOWED_VARS, BINOP_MAP, COMPARE_MAP, SELECT_FUNC, UNARYOP_MAP, is_reduction_call
 
 
 @dataclass(frozen=True)
@@ -26,6 +27,26 @@ class IRBinOp:
 
 
 @dataclass(frozen=True)
+class IRCompare:
+    """Elementwise comparison. Its value is a boolean mask, not a number:
+    the parser only allows it as a whole output or a where() condition."""
+
+    op: str
+    left: IRExpr
+    right: IRExpr
+
+
+@dataclass(frozen=True)
+class IRSelect:
+    """where(cond, when_true, when_false), elementwise. Both branches are
+    computed for every element (as in tl.where / torch.where); cond picks one."""
+
+    cond: IRExpr
+    when_true: IRExpr
+    when_false: IRExpr
+
+
+@dataclass(frozen=True)
 class IRUnaryOp:
     op: str
     operand: IRExpr
@@ -43,7 +64,7 @@ class IRReduce:
     arg: IRExpr
 
 
-IRExpr = IRVar | IRConst | IRBinOp | IRUnaryOp | IRCall | IRReduce
+IRExpr = IRVar | IRConst | IRBinOp | IRCompare | IRSelect | IRUnaryOp | IRCall | IRReduce
 
 
 @dataclass(frozen=True)
@@ -100,12 +121,19 @@ def _lower(node: ast.AST) -> IRExpr:
         op = BINOP_MAP[type(node.op).__name__]
         return IRBinOp(op, _lower(node.left), _lower(node.right))
 
+    if isinstance(node, ast.Compare):
+        op = COMPARE_MAP[type(node.ops[0]).__name__]
+        return IRCompare(op, _lower(node.left), _lower(node.comparators[0]))
+
     if isinstance(node, ast.UnaryOp):
         op = UNARYOP_MAP[type(node.op).__name__]
         return IRUnaryOp(op, _lower(node.operand))
 
     if isinstance(node, ast.Call):
         func = node.func.id
+        if func == SELECT_FUNC:
+            cond, when_true, when_false = (_lower(arg) for arg in node.args)
+            return IRSelect(cond, when_true, when_false)
         if is_reduction_call(func, len(node.args)):
             return IRReduce(func, _lower(node.args[0]))
         args = tuple(_lower(arg) for arg in node.args)
@@ -115,32 +143,53 @@ def _lower(node: ast.AST) -> IRExpr:
 
 
 def _collect_vars(expr: IRExpr) -> set[str]:
+    """Input variables (x, y) the expression reads directly."""
+    return _collect_names(expr) & ALLOWED_VARS
+
+
+def _collect_names(expr: IRExpr) -> set[str]:
+    """Every name the expression reads directly: inputs and temps (_t0, ...)."""
     match expr:
         case IRVar(name=name):
-            if name in ALLOWED_VARS:
-                return {name}
-            return set()
+            return {name}
         case IRConst():
             return set()
-        case IRBinOp(left=left, right=right):
-            return _collect_vars(left) | _collect_vars(right)
+        case IRBinOp(left=left, right=right) | IRCompare(left=left, right=right):
+            return _collect_names(left) | _collect_names(right)
+        case IRSelect(cond=cond, when_true=when_true, when_false=when_false):
+            return _collect_names(cond) | _collect_names(when_true) | _collect_names(when_false)
         case IRUnaryOp(operand=operand):
-            return _collect_vars(operand)
+            return _collect_names(operand)
         case IRCall(args=args):
             result: set[str] = set()
             for arg in args:
-                result |= _collect_vars(arg)
+                result |= _collect_names(arg)
             return result
         case IRReduce(arg=arg):
-            return _collect_vars(arg)
+            return _collect_names(arg)
+
+
+def reachable_temps(roots: Iterable[IRExpr], temps: Mapping[str, IRExpr]) -> set[str]:
+    """Names of the temps the roots need, directly or through other temps."""
+    reached: set[str] = set()
+    pending = [name for root in roots for name in _collect_names(root) if name in temps]
+    while pending:
+        name = pending.pop()
+        if name in reached:
+            continue
+        reached.add(name)
+        pending.extend(dep for dep in _collect_names(temps[name]) if dep in temps)
+    return reached
 
 
 def _depth(expr: IRExpr) -> int:
     match expr:
         case IRVar() | IRConst():
             return 0
-        case IRBinOp(left=left, right=right):
+        case IRBinOp(left=left, right=right) | IRCompare(left=left, right=right):
             return 1 + max(_depth(left), _depth(right))
+        case IRSelect(cond=cond, when_true=when_true, when_false=when_false):
+            return 1 + max(_depth(cond), _depth(when_true), _depth(when_false))
         case IRUnaryOp(operand=operand):
             return 1 + _depth(operand)
         case IRCall(args=args):
