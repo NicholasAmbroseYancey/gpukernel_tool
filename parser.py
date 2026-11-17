@@ -6,12 +6,13 @@ import ast
 import re
 
 from ops import (
-    ALLOWED_FUNCS,
+    ALL_FUNC_NAMES,
     ALLOWED_VARS,
     BINOP_MAP,
-    FUNC_ALIASES,
+    COMPARE_MAP,
     FUNC_ARITY,
     REDUCTIONS,
+    SELECT_FUNC,
     UNARYOP_MAP,
     is_allowed_func,
     is_reduction_call,
@@ -40,6 +41,10 @@ def parse_expression(source: str, *, rewrite: bool = True) -> ast.Expression:
     return tree
 
 
+# "name = expr", but not "x == y": `(?!=)` stops `==` from reading as an assignment.
+_ASSIGN_PATTERN = re.compile(r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)\s*(?P<expr>.+)$")
+
+
 def split_program(source: str) -> list[str]:
     """Statements of a program, separated by ';', newlines, or both."""
     return [part.strip() for part in re.split(r"[;\n]", source) if part.strip()]
@@ -55,14 +60,12 @@ def parse_program(source: str) -> list[tuple[str, str]]:
     if not chunks:
         raise ParseError("Empty program")
 
-    if len(chunks) == 1 and "=" not in chunks[0]:
+    matches = [_ASSIGN_PATTERN.match(chunk) for chunk in chunks]
+    if len(chunks) == 1 and not matches[0]:
         return [("out", chunks[0])]
 
     assignments: list[tuple[str, str]] = []
     auto_idx = 0
-    assign_pattern = re.compile(r"^(?P<name>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?P<expr>.+)$")
-
-    matches = [assign_pattern.match(chunk) for chunk in chunks]
     explicit_names = {match.group("name") for match in matches if match}
 
     for chunk, match in zip(chunks, matches):
@@ -109,6 +112,15 @@ def _validate_node(node: ast.AST, *, top_level: bool = False) -> None:
         _validate_node(node.right)
         return
 
+    if isinstance(node, ast.Compare):
+        if not top_level:
+            raise ParseError(
+                "A comparison must be a whole output or the condition of where(...), "
+                "e.g. x > y or where(x > y, x, y)"
+            )
+        _validate_compare(node)
+        return
+
     if isinstance(node, ast.UnaryOp):
         op_name = type(node.op).__name__
         if op_name not in UNARYOP_MAP:
@@ -119,11 +131,14 @@ def _validate_node(node: ast.AST, *, top_level: bool = False) -> None:
     if isinstance(node, ast.Call):
         if not isinstance(node.func, ast.Name):
             raise ParseError("Only simple function calls are supported (e.g. sin(x))")
+        if node.func.id == SELECT_FUNC:
+            _validate_select(node)
+            return
         func = normalize_func(node.func.id)
         if not is_allowed_func(node.func.id) and func not in REDUCTIONS:
             raise ParseError(
                 f"Unknown function: {node.func.id!r} "
-                f"(allowed: {sorted(ALLOWED_FUNCS | REDUCTIONS | set(FUNC_ALIASES))})"
+                f"(allowed: {sorted(ALL_FUNC_NAMES)})"
             )
         node.func.id = func
         if node.keywords:
@@ -144,3 +159,31 @@ def _validate_node(node: ast.AST, *, top_level: bool = False) -> None:
         return
 
     raise ParseError(f"Unsupported expression node: {type(node).__name__}")
+
+
+def _validate_compare(node: ast.Compare) -> None:
+    """One comparison of two numeric operands, e.g. x * 2 > y + 1."""
+    if len(node.ops) != 1:
+        raise ParseError("Chained comparisons like x < y < z are not supported; use one comparison")
+    op_name = type(node.ops[0]).__name__
+    if op_name not in COMPARE_MAP:
+        raise ParseError(f"Unsupported comparison: {op_name} (allowed: {', '.join(COMPARE_MAP.values())})")
+    # Operands are numeric, so a nested comparison like (x > y) > 0 is rejected.
+    _validate_node(node.left)
+    _validate_node(node.comparators[0])
+
+
+def _validate_select(node: ast.Call) -> None:
+    """where(cond, when_true, when_false): cond is one comparison, branches are numbers."""
+    if node.keywords:
+        raise ParseError("Keyword arguments are not supported")
+    if len(node.args) != 3:
+        raise ParseError(
+            f"{SELECT_FUNC}() expects exactly 3 arguments: {SELECT_FUNC}(condition, when_true, when_false)"
+        )
+    cond, when_true, when_false = node.args
+    if not isinstance(cond, ast.Compare):
+        raise ParseError(f"{SELECT_FUNC}() condition must be a comparison, e.g. {SELECT_FUNC}(x > y, x, y)")
+    _validate_compare(cond)
+    _validate_node(when_true)
+    _validate_node(when_false)

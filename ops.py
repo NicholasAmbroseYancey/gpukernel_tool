@@ -61,6 +61,23 @@ UNARYOP_MAP = {
     "USub": "-",
 }
 
+# A comparison yields a boolean mask, so it may only be a whole output (stored
+# as 1.0 / 0.0) or the condition of where(cond, a, b).
+COMPARE_MAP = {
+    "Lt": "<",
+    "LtE": "<=",
+    "Gt": ">",
+    "GtE": ">=",
+    "Eq": "==",
+    "NotEq": "!=",
+}
+
+# where(cond, a, b): elementwise select. Lowered to IRSelect, not an IRCall.
+SELECT_FUNC = "where"
+
+# Every function name a user may write. Shared by parser errors and LLM prompts.
+ALL_FUNC_NAMES = frozenset(ALLOWED_FUNCS | REDUCTIONS | set(FUNC_ALIASES) | {SELECT_FUNC})
+
 TRITON_BINOPS = {
     "+": "+",
     "-": "-",
@@ -112,6 +129,15 @@ TORCH_FUNCS = {
     "acos": torch.acos,
     "atan": torch.atan,
     "atan2": torch.atan2,
+}
+
+TORCH_COMPARES = {
+    "<": torch.lt,
+    "<=": torch.le,
+    ">": torch.gt,
+    ">=": torch.ge,
+    "==": torch.eq,
+    "!=": torch.ne,
 }
 
 TORCH_REDUCTIONS = {
