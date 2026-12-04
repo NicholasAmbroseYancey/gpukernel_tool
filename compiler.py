@@ -1,6 +1,6 @@
 """End-to-end compiler: expression → AST → IR → Triton kernel."""
 
-from fusion import fuse_outputs
+from fusion import eliminate_dead_temps, fuse_outputs
 from ir import IRMultiProgram, IRProgram, IRReduce, ast_to_ir, build_multi_program, expr_to_ir
 from kernel_gen import generate_kernel, generate_multi_kernel
 from parser import parse_expression, parse_program, split_program
@@ -18,6 +18,13 @@ def compile_expression(source: str) -> tuple[str, IRProgram]:
 
 
 def compile_program(source: str) -> tuple[str, IRMultiProgram]:
+    program = eliminate_dead_temps(lower_program(source))
+    code = generate_multi_kernel(program)
+    return code, program
+
+
+def lower_program(source: str) -> IRMultiProgram:
+    """Parse, lower and fuse a multi-output program, before dead-temp elimination."""
     assignments = parse_program(source)
     lowered: list[tuple[str, object]] = []
     for name, expr_source in assignments:
@@ -26,9 +33,7 @@ def compile_program(source: str) -> tuple[str, IRMultiProgram]:
 
     expr_assignments = [(name, expr) for name, expr in lowered]
     temps, fused = fuse_outputs(expr_assignments)
-    program = build_multi_program(fused, temps)
-    code = generate_multi_kernel(program)
-    return code, program
+    return build_multi_program(fused, temps)
 
 
 def output_reduction(source: str) -> str | None:

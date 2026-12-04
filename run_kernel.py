@@ -5,7 +5,7 @@ import torch
 from compiler import is_multi_output
 from feedback import DiffStats, FailureFeedback, LintIssue
 from kernel_lint import extract_output_expr, lint_kernel
-from launch import NO_DEVICE_MESSAGE, kernel_device, make_multi_tensors, make_single_output
+from launch import NO_DEVICE_MESSAGE, kernel_device, make_inputs, make_multi_tensors, make_single_output
 from verify import check, check_multi, compute_diff, compute_multi_diff
 
 
@@ -52,9 +52,9 @@ def load_kernel():
     return mod.kernel
 
 
-def run(expression, *, kernel_code: str | None = None):
+def run(expression, *, kernel_code: str | None = None, dtype=None):
     if is_multi_output(expression):
-        return run_program(expression, kernel_code=kernel_code)
+        return run_program(expression, kernel_code=kernel_code, dtype=dtype)
 
     if kernel_code is not None:
         lint_result = lint_code(kernel_code)
@@ -73,9 +73,8 @@ def run(expression, *, kernel_code: str | None = None):
     import triton
 
     n = 1024
-    x = torch.randn(n, device=device, dtype=torch.float32)
-    y = torch.randn(n, device=device, dtype=torch.float32)
-    out = make_single_output(expression, n, device=device)
+    x, y = make_inputs(n, device=device, dtype=dtype)
+    out = make_single_output(expression, n, device=device, dtype=dtype)
 
     block_size = 256
     grid = lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"]),)
@@ -111,7 +110,7 @@ def run(expression, *, kernel_code: str | None = None):
     )
 
 
-def run_program(source: str, *, kernel_code: str | None = None):
+def run_program(source: str, *, kernel_code: str | None = None, dtype=None):
     if kernel_code is not None:
         lint_result = lint_code(kernel_code)
         if lint_result is not None:
@@ -129,7 +128,7 @@ def run_program(source: str, *, kernel_code: str | None = None):
     import triton
 
     n = 1024
-    x, y, outputs, program = make_multi_tensors(source, n=n, device=device)
+    x, y, outputs, program = make_multi_tensors(source, n=n, device=device, dtype=dtype)
 
     block_size = 256
     grid = lambda meta: (triton.cdiv(n, meta["BLOCK_SIZE"]),)

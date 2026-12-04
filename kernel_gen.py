@@ -1,9 +1,29 @@
-"""Deterministic IR → Triton kernel generation."""
+"""Deterministic IR → Triton kernel generation.
+
+Kernels load x and y in whatever dtype they are stored in (float32, float16 or
+bfloat16), compute in float32, and tl.store rounds the result to the output
+buffer's dtype. Rounding once at the end, instead of after every operation, is
+what the reference does too (verify.reference), so the two agree to within one
+rounding of the output.
+"""
 
 import math
 
 from evaluator import constant_value
-from ir import IRAssignment, IRBinOp, IRCall, IRConst, IRExpr, IRMultiProgram, IRProgram, IRReduce, IRUnaryOp, IRVar
+from ir import (
+    IRAssignment,
+    IRBinOp,
+    IRCall,
+    IRCompare,
+    IRConst,
+    IRExpr,
+    IRMultiProgram,
+    IRProgram,
+    IRReduce,
+    IRSelect,
+    IRUnaryOp,
+    IRVar,
+)
 from ops import REDUCTION_IDENTITY, TRITON_REDUCTIONS, to_float32, triton_func_call
 from triton_helpers import helpers_for
 
@@ -27,8 +47,8 @@ def kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
-    x = tl.load(x_ptr + offsets, mask=mask)
-    y = tl.load(y_ptr + offsets, mask=mask)
+    x = tl.load(x_ptr + offsets, mask=mask).to(tl.float32)
+    y = tl.load(y_ptr + offsets, mask=mask).to(tl.float32)
 
     out = {output_expr}
 
@@ -86,8 +106,8 @@ def kernel(x_ptr, y_ptr, {ptr_params}, n_elements, BLOCK_SIZE: tl.constexpr):
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
-    x = tl.load(x_ptr + offsets, mask=mask)
-    y = tl.load(y_ptr + offsets, mask=mask)
+    x = tl.load(x_ptr + offsets, mask=mask).to(tl.float32)
+    y = tl.load(y_ptr + offsets, mask=mask).to(tl.float32)
 
 {chr(10).join(body_lines)}
 
@@ -130,6 +150,11 @@ def emit_triton(expr: IRExpr) -> str:
                 # and make asin/acos NaN where torch's correctly rounded division isn't.
                 return f"tl.div_rn({left_s}, {right_s})"
             return f"({left_s} {op} {right_s})"
+        case IRCompare(op=op, left=left, right=right):
+            # A Triton int1 mask; tl.store casts it to the float output as 1.0 / 0.0.
+            return f"({emit_triton(left)} {op} {emit_triton(right)})"
+        case IRSelect(cond=cond, when_true=when_true, when_false=when_false):
+            return f"tl.where({emit_triton(cond)}, {emit_triton(when_true)}, {emit_triton(when_false)})"
         case IRUnaryOp(op=op, operand=operand):
             if op == "+":
                 # Triton tensors have no unary +.

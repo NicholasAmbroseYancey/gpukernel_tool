@@ -73,7 +73,7 @@ class TestLLMFixLoop(unittest.TestCase):
 
     @patch("pipeline.execute_attempt")
     def test_attempt_budget_is_respected(self, execute):
-        execute.side_effect = lambda expr, code: _verify_failure(expr)
+        execute.side_effect = lambda expr, code, **kwargs: _verify_failure(expr)
         with patch("pipeline.generate", return_value="x + y") as generate:
             result = run_pipeline("x + y", max_attempts=3, use_llm=True)
         self.assertFalse(result.success)
@@ -120,7 +120,7 @@ class TestLLMIsAdversarial(unittest.TestCase):
     """A bad LLM reply or an unreachable Ollama must never crash the loop."""
 
     @patch("pipeline.generate", return_value="Sure! Here is the fixed expression:")
-    @patch("pipeline.execute_attempt", side_effect=lambda expr, code: _verify_failure(expr))
+    @patch("pipeline.execute_attempt", side_effect=lambda expr, code, **kwargs: _verify_failure(expr))
     def test_chatty_reply_does_not_crash(self, execute, generate):
         result = run_pipeline("x + y", max_attempts=3, use_llm=True)
         self.assertFalse(result.success)
@@ -141,14 +141,14 @@ class TestLLMIsAdversarial(unittest.TestCase):
         self.assertIn("previous_fix_rejected", generate.call_args_list[1].args[0])
 
     @patch("pipeline.generate", return_value="TRITON:")
-    @patch("pipeline.execute_attempt", side_effect=lambda expr, code: _verify_failure(expr))
+    @patch("pipeline.execute_attempt", side_effect=lambda expr, code, **kwargs: _verify_failure(expr))
     def test_empty_triton_fix_is_rejected(self, execute, generate):
         result = run_pipeline("x + y", max_attempts=2, use_llm=True)
         self.assertFalse(result.success)
         self.assertEqual(execute.call_count, 1)
 
     @patch("pipeline.generate", side_effect=OllamaError("server down"))
-    @patch("pipeline.execute_attempt", side_effect=lambda expr, code: _verify_failure(expr))
+    @patch("pipeline.execute_attempt", side_effect=lambda expr, code, **kwargs: _verify_failure(expr))
     def test_ollama_down_stops_without_crashing(self, execute, generate):
         result = run_pipeline("x + y", max_attempts=3, use_llm=True)
         self.assertFalse(result.success)

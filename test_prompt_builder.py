@@ -5,8 +5,10 @@ from unittest.mock import patch
 
 from ai_optimizer import run_ai_compiler
 from benchmark import BenchmarkReport, estimate_memory
+from feedback import FailureFeedback
+from ir_analysis import analyze_source
 from pipeline import PipelineResult
-from prompt_builder import MAX_HISTORY, OUTCOME_REASONS, PlanAttempt, optimize_prompt
+from prompt_builder import MAX_HISTORY, OUTCOME_REASONS, PlanAttempt, fix_prompt, optimize_prompt
 
 
 def _bench(triton_ms=1.0, block_size=256):
@@ -64,6 +66,20 @@ class TestOptimizePromptHistory(unittest.TestCase):
         self.assertIn("...", line)
 
 
+class TestPromptDescribesLanguage(unittest.TestCase):
+    def test_prompts_mention_comparisons_and_where(self):
+        feedback = FailureFeedback(stage="verify", message="mismatch", expression="x > y", kernel_code="")
+        for prompt in [_prompt(), fix_prompt(feedback)]:
+            self.assertIn("where", prompt.split("functions:", 1)[1].splitlines()[0])
+            self.assertIn("where(x > y, x, y)", prompt)
+
+    def test_optimize_prompt_carries_ir_analysis(self):
+        summary = analyze_source("out0 = where(x > y, x * y, y); out1 = x * y")
+        prompt = optimize_prompt(source="...", benchmark=_bench(), ir_summary=summary, round_idx=1)
+        self.assertIn("IR analysis:\n" + summary, prompt)
+        self.assertIn("_t0 <- x, y  [used by: out0, out1]", prompt)
+
+
 class TestLoopFeedsHistory(unittest.TestCase):
     """The optimizer loop passes each round's outcome into the next prompt."""
 
@@ -84,7 +100,7 @@ class TestLoopFeedsHistory(unittest.TestCase):
     def prompts(self, replies, timings):
         self.mocks["llm"].side_effect = replies
         self.mocks["bench"].side_effect = [_bench(ms) for ms in timings]
-        run_ai_compiler("x * y + x", n=1024, max_rounds=len(replies))
+        run_ai_compiler("x * y + x", n=1024, max_rounds=len(replies), candidates=1)
         return [call.args[0] for call in self.mocks["llm"].call_args_list]
 
     def test_first_round_has_no_history(self):

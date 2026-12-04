@@ -1,8 +1,9 @@
 import argparse
 
-from ai_optimizer import run_ai_compiler
+from ai_optimizer import DEFAULT_CANDIDATES, DEFAULT_MAX_ROUNDS, run_ai_compiler
 from benchmark import run_benchmark
 from config import DEFAULT_N
+from launch import DTYPES
 from pipeline import run_pipeline
 from report import save_speedup_graph, save_text_report
 
@@ -49,7 +50,27 @@ def main() -> None:
         action="store_true",
         help="Skip LLM fix/optimize steps",
     )
+    parser.add_argument(
+        "--dtype",
+        choices=list(DTYPES),
+        default="float32",
+        help="Input and output dtype; kernels compute in float32 (default float32)",
+    )
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=DEFAULT_MAX_ROUNDS,
+        help=f"Most optimizer rounds; stops earlier on a plateau (default {DEFAULT_MAX_ROUNDS})",
+    )
+    parser.add_argument(
+        "--candidates",
+        type=int,
+        default=DEFAULT_CANDIDATES,
+        help=f"LLM plans per optimizer round; the fastest verified one is kept (default {DEFAULT_CANDIDATES})",
+    )
     args = parser.parse_args()
+    if args.rounds < 1 or args.candidates < 1:
+        parser.error("--rounds and --candidates must be at least 1")
 
     source = read_input()
 
@@ -57,7 +78,10 @@ def main() -> None:
         result = run_ai_compiler(
             source,
             n=args.n,
+            max_rounds=args.rounds,
+            candidates=args.candidates,
             use_llm=not args.no_llm,
+            dtype=args.dtype,
         )
         mode = "multi-output" if result.multi else "single-output"
         print(f"\nMode: {mode}")
@@ -78,7 +102,8 @@ def main() -> None:
         print("Saved optimized kernel")
         return
 
-    result = run_pipeline(source, use_llm=not args.no_llm)
+    # --benchmark also verifies every size in the sweep before timing.
+    result = run_pipeline(source, use_llm=not args.no_llm, dtype=args.dtype, size_sweep=args.benchmark)
     mode = "multi-output" if result.multi else "single-output"
     print(f"\nMode: {mode}")
     print(f"Source: {result.expression}")
@@ -91,12 +116,12 @@ def main() -> None:
             print(result.last_feedback.to_prompt())
         exit(1)
 
-    print("Kernel correct")
+    print("Kernel correct" + (" at every size in the sweep" if args.benchmark else ""))
     print("Saved kernel")
 
     if args.benchmark:
         try:
-            bench = run_benchmark(result.expression, n=args.n, autotune=True)
+            bench = run_benchmark(result.expression, n=args.n, autotune=True, dtype=args.dtype)
             print("\nBenchmark:")
             print(bench.summary())
             print(f"Report: {save_text_report(bench)}")

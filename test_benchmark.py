@@ -3,7 +3,9 @@
 import unittest
 
 from benchmark import BlockSizeResult, BenchmarkReport, MemoryStats, estimate_memory
-from ir_analysis import analyze_source
+from compiler import compile_program, lower_program
+from ir import IRBinOp, IRCall, IRConst, IRVar, build_multi_program
+from ir_analysis import ValueDeps, analyze_source, program_dependencies
 from optimizer_plan import OptimizerPlan, parse_optimizer_plan
 from report import save_text_report
 
@@ -73,6 +75,8 @@ class TestOptimizerPlan(unittest.TestCase):
 
 
 class TestIRAnalysis(unittest.TestCase):
+    SHARED = "out0 = x * y\nout1 = x + y\nout2 = x * y + sin(x)"
+
     def test_single_expression_analysis(self):
         summary = analyze_source("x * y + sin(x)")
         self.assertIn("mode=single-output", summary)
@@ -83,6 +87,67 @@ class TestIRAnalysis(unittest.TestCase):
         summary = analyze_source(source)
         self.assertIn("mode=multi-output", summary)
         self.assertIn("shared_temps=1", summary)
+
+    def test_dependencies_of_shared_temp(self):
+        _, program = compile_program(self.SHARED)
+        xy = ("x", "y")
+        self.assertEqual(
+            program_dependencies(program),
+            [
+                ValueDeps("_t0", "temp", inputs=xy, temps=(), all_inputs=xy, used_by=("out0", "out2")),
+                ValueDeps("out0", "output", inputs=(), temps=("_t0",), all_inputs=xy, used_by=()),
+                ValueDeps("out1", "output", inputs=xy, temps=(), all_inputs=xy, used_by=()),
+                ValueDeps("out2", "output", inputs=("x",), temps=("_t0",), all_inputs=xy, used_by=()),
+            ],
+        )
+
+    def test_dependencies_follow_temp_chains(self):
+        program = build_multi_program(
+            [("out0", IRBinOp("+", IRVar("_t1"), IRVar("y"))), ("out1", IRVar("y"))],
+            [("_t0", IRBinOp("*", IRVar("x"), IRConst(2.0))), ("_t1", IRCall("sin", (IRVar("_t0"),)))],
+        )
+        deps = {d.name: d for d in program_dependencies(program)}
+        # out0 needs _t0 only through _t1, and still counts as its consumer.
+        self.assertEqual(deps["_t0"].used_by, ("out0",))
+        self.assertEqual((deps["_t1"].temps, deps["_t1"].all_inputs), (("_t0",), ("x",)))
+        out0 = deps["out0"]
+        self.assertEqual((out0.inputs, out0.temps, out0.all_inputs), (("y",), ("_t1",), ("x", "y")))
+        self.assertEqual(deps["out1"].all_inputs, ("y",))
+
+    def test_dead_temp_has_no_consumers_before_elimination(self):
+        deps = {d.name: d for d in program_dependencies(lower_program("out0 = sin(x * y); out1 = cos(sin(x * y))"))}
+        self.assertEqual(deps["_t0"].used_by, ("out0", "out1"))
+        self.assertEqual(deps["_t1"].used_by, ())
+
+    def test_summary_lists_temps_and_dependencies(self):
+        summary = analyze_source(self.SHARED)
+        self.assertIn("temps:\n  _t0: (x * y)\n", summary)
+        self.assertIn(
+            "dependencies:\n"
+            "  _t0 <- x, y  [used by: out0, out2]\n"
+            "  out0 <- _t0  [inputs: x, y]\n"
+            "  out1 <- x, y\n"
+            "  out2 <- _t0, x  [inputs: x, y]",
+            summary,
+        )
+        # Work inside a temp is counted once, as the kernel does it once.
+        self.assertIn("binops={'*': 1, '+': 2}", summary)
+
+    def test_summary_reports_dead_temps(self):
+        summary = analyze_source("out0 = sin(x * y); out1 = cos(sin(x * y))")
+        self.assertIn("shared_temps=1", summary)
+        self.assertIn("dead_temps_removed=1 (_t1)", summary)
+        self.assertNotIn("_t1 <-", summary)
+        self.assertIn("dead_temps_removed=0", analyze_source(self.SHARED))
+
+    def test_summary_reports_compares_and_selects(self):
+        single = analyze_source("where(x > y, x, y)")
+        for text in ["compares={'>': 1}", "selects=1", "expr: where((x > y), x, y)", "dependencies:\n  out <- x, y"]:
+            self.assertIn(text, single)
+        multi = analyze_source("out0 = x > y; out1 = where(x > y, x, y)")
+        for text in ["compares={'>': 1}", "selects=1", "_t0: (x > y)", "_t0 <- x, y  [used by: out0, out1]"]:
+            self.assertIn(text, multi)
+        self.assertIn("compares={}", analyze_source("x * y"))
 
 
 class TestReport(unittest.TestCase):
