@@ -7,18 +7,20 @@
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <div class="page">
-      <header class="topbar">
+    <header class="topbar">
+      <div class="topbar-inner">
         <div>
-          <h1>KernelForge</h1>
+          <h1 class="brand-wordmark"><span class="brand-kernel">Kernel</span><span class="brand-forge">Forge</span></h1>
           <p>Expression-to-kernel compiler preview</p>
         </div>
         <div class="badges">
           <span class="badge">CLI backend</span>
           <span class="badge alt">Local prototype</span>
         </div>
-      </header>
+      </div>
+    </header>
 
+    <div class="page">
       <main class="layout">
         <section class="panel input-panel">
           <h2>1. Compile and reference</h2>
@@ -33,8 +35,6 @@
           <div class="button-row">
             <button id="compileBtn">Compile + CPU Reference</button>
             <button id="optimizeBtn">Optimize</button>
-            <button id="unitBtn" class="secondary">Run unit tests</button>
-            <button id="kernelBtn" class="secondary">Run kernel tests</button>
           </div>
           <label class="check" for="useLlm">
             <input type="checkbox" id="useLlm" checked />
@@ -56,7 +56,10 @@
         <section class="panel output-panel">
           <div class="panel-head">
             <h2>2. Compiled Kernel</h2>
-            <button id="copyBtn" class="secondary small" disabled>Copy</button>
+            <div class="output-actions">
+              <span id="kernelUpdating" class="update-indicator" hidden>Updating</span>
+              <button id="copyBtn" class="secondary small" disabled>Copy</button>
+            </div>
           </div>
           <pre id="kernelOutput">No kernel generated yet.</pre>
         </section>
@@ -65,7 +68,10 @@
       <section id="referencePanel" class="panel reference-panel" hidden>
         <div class="panel-head">
           <h2>Reference output</h2>
-          <span class="badge alt">PyTorch · CPU</span>
+          <div class="output-actions">
+            <span id="referenceUpdating" class="update-indicator" hidden>Updating</span>
+            <span class="badge alt">PyTorch · CPU</span>
+          </div>
         </div>
         <p class="reference-expression">
           Expression: <code id="referenceExpression"></code>
@@ -177,7 +183,11 @@
           <h2>Diagnostics &amp; Test logs</h2>
           <span id="testBadge" class="result-badge hidden"></span>
         </div>
-        <details id="testDetails" open>
+        <div class="button-row test-actions">
+          <button id="unitBtn" class="secondary">Run unit tests</button>
+          <button id="kernelBtn" class="secondary">Run kernel tests</button>
+        </div>
+        <details id="testDetails">
           <summary>Raw log</summary>
           <pre id="testOutput">Run a test tier to inspect results.</pre>
         </details>

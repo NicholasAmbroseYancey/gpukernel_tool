@@ -577,6 +577,16 @@ button.chip:hover:not(:disabled) {
   border-top: 2px solid var(--accent-soft);
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .reference-panel {
+    transition: opacity 0.18s ease;
+  }
+
+  .reference-panel.is-updating {
+    opacity: 0.72;
+  }
+}
+
 .reference-panel[hidden],
 .reference-table-wrap[hidden] {
   display: none;
@@ -748,6 +758,10 @@ button.chip:hover:not(:disabled) {
   .comparison-fill {
     transition: none;
   }
+
+  .reference-panel {
+    transition: none;
+  }
 }
 
 label.check select {
@@ -760,4 +774,98 @@ label.check select {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.85rem;
   line-height: 1.5;
+}
+
+.brand-wordmark {
+  display: flex;
+  align-items: center;
+  gap: 0.12em;
+}
+
+.brand-kernel {
+  color: var(--aggie-gold);
+}
+
+.brand-forge {
+  color: #347dc0;
+}
+
+.topbar {
+  display: block;
+  padding: 0;
+  background: #040b15;
+  border-bottom: 1px solid var(--border);
+}
+
+.topbar-inner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 16px 28px;
+}
+
+.status {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 46px;
+}
+
+.status.loading::before,
+.update-indicator::before {
+  content: '';
+  flex: 0 0 auto;
+  width: 0.9em;
+  height: 0.9em;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: spin 0.8s linear infinite;
+}
+
+.status.loading {
+  color: #d7eaff;
+}
+
+.output-panel #kernelOutput {
+  height: clamp(18rem, 42vh, 30rem);
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.output-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.update-indicator:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.test-actions {
+  margin: 0 0 12px;
+}
+
+@media (max-width: 800px) {
+  .topbar-inner {
+    align-items: flex-start;
+    flex-direction: column;
+    padding: 16px 14px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .status.loading::before,
+  .update-indicator::before {
+    animation: none;
+  }
 }
