@@ -436,38 +436,49 @@ def verify_correctness(
     and memory limits (see sandbox.py), so a kernel that hangs or crashes
     counts as failed instead of taking the tool down."""
     sizes = list(sizes) if sizes else [n]
+    return not _failed_sizes(source, sizes, block_size, dtype, isolated=isolated)
+
+
+def _failed_sizes(source: str, sizes: list[int], block_size: int, dtype, *, isolated: bool) -> list[int]:
+    dtype = resolve_dtype(dtype)
     if isolated:
         from sandbox import isolation_enabled, run_isolated
 
         if isolation_enabled():
-            result = run_isolated(_verify_in_process, source, sizes, block_size, resolve_dtype(dtype))
+            result = run_isolated(_failed_sizes_in_process, source, sizes, block_size, dtype)
             if not result.ok:
+                # A hang or crash stops the whole run, so no size counts as passed.
                 print(f"  verification {result.failure}: {result.message.splitlines()[0] if result.message else ''}")
-                return False
-            return bool(result.value)
-    return _verify_in_process(source, sizes, block_size, resolve_dtype(dtype))
+                return list(sizes)
+            return list(result.value)
+    return _failed_sizes_in_process(source, sizes, block_size, dtype)
 
 
-def _verify_in_process(source: str, sizes: list[int], block_size: int, dtype) -> bool:
+def _failed_sizes_in_process(source: str, sizes: list[int], block_size: int, dtype) -> list[int]:
     if kernel_device() is None:
-        return False
+        return list(sizes)
 
     from verify import check, check_multi
 
     multi = is_multi_output(source)
     kernel = load_kernel()
+    failed = []
     for n in sizes:
-        if multi:
-            x, y, outputs, program = make_multi_tensors(source, n=n, dtype=dtype)
-            launch_multi(kernel, x, y, outputs, program, block_size=block_size)
-            ok = check_multi(x, y, outputs, source)
-        else:
-            x, y, out = make_single_tensors(n=n, source=source, dtype=dtype)
-            launch_single(kernel, x, y, out, block_size=block_size)
-            ok = check(x, y, out, source)
+        try:
+            if multi:
+                x, y, outputs, program = make_multi_tensors(source, n=n, dtype=dtype)
+                launch_multi(kernel, x, y, outputs, program, block_size=block_size)
+                ok = check_multi(x, y, outputs, source)
+            else:
+                x, y, out = make_single_tensors(n=n, source=source, dtype=dtype)
+                launch_single(kernel, x, y, out, block_size=block_size)
+                ok = check(x, y, out, source)
+        except Exception as error:  # e.g. out of memory at the largest size
+            print(f"  verification error at n={n:,}: {type(error).__name__}: {error}")
+            ok = False
         if not ok:
-            return False
-    return True
+            failed.append(n)
+    return failed
 
 
 def default_verify_sizes() -> list[int]:
@@ -483,12 +494,6 @@ def verify_size_sweep(
     isolated: bool = False,
 ) -> list[int]:
     """Verify the saved kernel at every size in the sweep; return the sizes
-    that failed (empty when it is correct everywhere)."""
-    sizes = sizes or default_verify_sizes()
-    if isolated and verify_correctness(source, block_size=block_size, dtype=dtype, sizes=sizes, isolated=True):
-        return []
-    return [
-        n
-        for n in sizes
-        if not verify_correctness(source, n=n, block_size=block_size, dtype=dtype)
-    ]
+    that failed (empty when it is correct everywhere). With isolated=True the
+    whole sweep runs in one child process with time and memory limits."""
+    return _failed_sizes(source, list(sizes or default_verify_sizes()), block_size, dtype, isolated=isolated)

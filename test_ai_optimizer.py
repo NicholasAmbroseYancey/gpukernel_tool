@@ -134,11 +134,11 @@ def test_new_plan_resets_repeat_counter(mocks):
     replies = [
         "BLOCK_SIZE: 512",
         "BLOCK_SIZE: 512",   # repeat 1
-        "BLOCK_SIZE: 1024",  # new -> counter resets
+        "BLOCK_SIZE: 1024",  # new (and faster) -> both counters reset
         "BLOCK_SIZE: 512",   # repeat 1 again, not 2
         "BLOCK_SIZE: 128",   # still running
     ]
-    _run(mocks, replies, [(1.0, 256), (0.9, 512), (0.95, 1024), (0.97, 128)])
+    _run(mocks, replies, [(1.0, 256), (0.9, 512), (0.8, 1024), (0.97, 128)])
     assert mocks["llm"].call_count == 5
     assert mocks["bench"].call_count == 4
 
@@ -167,6 +167,14 @@ def test_stops_on_a_plateau(mocks):
     result = _run(mocks, replies, [(1.0, 256)] + [(1.0, 256)] * 6, max_rounds=8)
     assert mocks["llm"].call_count == PLATEAU_ROUNDS
     assert len(result.plans) == PLATEAU_ROUNDS
+
+
+def test_rounds_of_only_invalid_plans_count_toward_the_plateau(mocks):
+    # Seen with qwen2.5-coder:7b: plans that use undefined names, every round.
+    replies = ["PROGRAM:\nout0 = _t0 + 1"] * 8
+    result = _run(mocks, replies, [(1.0, 256)], max_rounds=8)
+    assert mocks["llm"].call_count == PLATEAU_ROUNDS
+    assert result.benchmark.triton_ms == 1.0
 
 
 def test_program_form_of_the_same_expression_is_not_math_changing(mocks):

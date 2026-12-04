@@ -39,7 +39,7 @@ NOISE_MARGIN = 0.02  # 2%
 # proposes configurations that have already been tried.
 MAX_REPEATED_PLANS = 2
 
-# Stop after this many benchmarked rounds in a row with no improvement.
+# Stop after this many rounds in a row with no improvement.
 PLATEAU_ROUNDS = 3
 
 # Rounds and plans per round when the caller does not say.
@@ -119,7 +119,8 @@ def run_ai_compiler(
     in the sweep, and beat the best time by more than NOISE_MARGIN; the
     fastest such plan of the round is kept. The loop stops after `max_rounds`,
     after MAX_REPEATED_PLANS rounds that only repeat earlier plans, or after
-    PLATEAU_ROUNDS benchmarked rounds in a row without an improvement.
+    PLATEAU_ROUNDS rounds in a row without an improvement
+    (for any reason: invalid, repeated, failed or slower plans).
     """
     compile_result = run_pipeline(source, use_llm=use_llm, dtype=dtype, size_sweep=True)
     if not compile_result.success:
@@ -184,27 +185,25 @@ def run_ai_compiler(
         ]
         benchmarked = [item for item in outcomes if isinstance(item, _Candidate)]
 
-        if all(item == "repeat" for item in outcomes):
-            repeated_rounds += 1
-            if repeated_rounds >= MAX_REPEATED_PLANS:
-                print(f"  stopping early: {repeated_rounds} rounds of repeated plans in a row")
-                break
-            continue
-        repeated_rounds = 0
+        repeated_rounds = repeated_rounds + 1 if all(item == "repeat" for item in outcomes) else 0
+        if repeated_rounds >= MAX_REPEATED_PLANS:
+            print(f"  stopping early: {repeated_rounds} rounds of repeated plans in a row")
+            break
 
-        if not benchmarked:
-            continue  # every plan was invalid or failed verification
-        fastest = min(benchmarked, key=lambda item: item.benchmark.triton_ms)
-        verdict = classify_candidate(fastest.benchmark.triton_ms, best.benchmark.triton_ms)
-        if verdict == "improved":
-            print(
-                f"  improved: {best.benchmark.triton_ms:.4f} ms -> "
-                f"{fastest.benchmark.triton_ms:.4f} ms "
-                f"({fastest.benchmark.speedup:.2f}x vs PyTorch)"
-            )
-            best = fastest
-            plateau_rounds = 0
-            continue
+        if benchmarked:
+            fastest = min(benchmarked, key=lambda item: item.benchmark.triton_ms)
+            verdict = classify_candidate(fastest.benchmark.triton_ms, best.benchmark.triton_ms)
+            if verdict == "improved":
+                print(
+                    f"  improved: {best.benchmark.triton_ms:.4f} ms -> "
+                    f"{fastest.benchmark.triton_ms:.4f} ms "
+                    f"({fastest.benchmark.speedup:.2f}x vs PyTorch)"
+                )
+                best = fastest
+                plateau_rounds = 0
+                continue
+        # Nothing faster this round: every plan was invalid, repeated, failed
+        # verification or was slower. Each such round counts toward the plateau.
         plateau_rounds += 1
         if plateau_rounds >= PLATEAU_ROUNDS:
             print(f"  stopping early: no improvement in {plateau_rounds} rounds in a row")

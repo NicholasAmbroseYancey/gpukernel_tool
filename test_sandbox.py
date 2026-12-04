@@ -72,3 +72,43 @@ def test_isolated_verification_of_real_kernels():
     assert verify_correctness(result.expression, sizes=[7, 4097], isolated=True)
     save_kernel_source(result.kernel_code.replace("out = ((x * y) + tl.sin(x))", "out = ((x * y) + tl.cos(x))"))
     assert not verify_correctness(result.expression, sizes=[7, 4097], isolated=True)
+
+
+@pytest.mark.kernel
+def test_sweep_of_a_crashing_kernel_fails_every_size_without_crashing_us():
+    from benchmark import verify_size_sweep
+    from kernel_writer import save_kernel_source
+    from pipeline import run_pipeline
+
+    result = run_pipeline("x + y", max_attempts=1, use_llm=False)
+    assert result.success
+    # Importing this kernel kills the process that loads it.
+    save_kernel_source("import os\nos.abort()\n" + result.kernel_code)
+    assert verify_size_sweep("x + y", sizes=[7, 1000], isolated=True) == [7, 1000]
+
+
+@pytest.mark.kernel
+def test_a_kernel_that_raises_counts_as_failed_in_process():
+    from benchmark import verify_correctness, verify_size_sweep
+    from kernel_writer import save_kernel_source
+    from pipeline import run_pipeline
+
+    result = run_pipeline("x + y", max_attempts=1, use_llm=False)
+    broken = result.kernel_code.replace("out = (x + y)", "out = (x + no_such_name)")
+    assert broken != result.kernel_code
+    save_kernel_source(broken)
+    assert verify_size_sweep("x + y", sizes=[7, 1000]) == [7, 1000]
+    assert not verify_correctness("x + y", n=7)
+
+
+@pytest.mark.kernel
+def test_pipeline_attempts_run_in_the_sandbox():
+    from pipeline import execute_attempt, run_pipeline
+
+    result = run_pipeline("x * y", max_attempts=1, use_llm=False)
+    ok, feedback = execute_attempt("x * y", result.kernel_code, isolated=True, size_sweep=True)
+    assert ok and feedback is None
+    wrong = result.kernel_code.replace("out = (x * y)", "out = (x + y)")
+    assert wrong != result.kernel_code
+    ok, feedback = execute_attempt("x * y", wrong, isolated=True)
+    assert not ok and feedback is not None

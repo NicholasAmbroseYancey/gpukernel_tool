@@ -138,7 +138,7 @@ One command starts the web UI with Ollama and the `qwen2.5-coder:7b` model (down
 
 ```bash
 docker compose up --build
-# then open http://localhost:8000
+# then open http://localhost:8000 (KERNELFORGE_PORT=8080 docker compose up to use another port)
 ```
 
 This needs an NVIDIA GPU and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)

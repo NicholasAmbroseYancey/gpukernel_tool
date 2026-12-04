@@ -1,5 +1,6 @@
 # One-command demonstration: `docker compose up --build`, then open
-# http://localhost:8000. Needs an NVIDIA GPU and the NVIDIA Container Toolkit.
+# http://localhost:8000 (set KERNELFORGE_PORT to use another host port).
+# Needs an NVIDIA GPU and the NVIDIA Container Toolkit.
 # The first start downloads the qwen2.5-coder:7b model (about 4.7 GB) into the
 # `ollama` volume; later starts reuse it.
 services:
@@ -37,7 +38,7 @@ services:
       ollama-pull:
         condition: service_completed_successfully
     ports:
-      - "127.0.0.1:8000:8000"
+      - "127.0.0.1:${KERNELFORGE_PORT:-8000}:8000"
     environment:
       OLLAMA_URL: http://ollama:11434/api/chat
       OLLAMA_MODEL: qwen2.5-coder:7b

@@ -8,7 +8,7 @@ is strictly faster, and a bad LLM reply never crashes the loop.
 import unittest
 from unittest.mock import patch
 
-from ai_optimizer import run_ai_compiler
+from ai_optimizer import PLATEAU_ROUNDS, run_ai_compiler
 from benchmark import BenchmarkReport, estimate_memory
 from ollama_client import OllamaError
 from pipeline import PipelineResult
@@ -95,7 +95,8 @@ class OptimizerLoopTest(unittest.TestCase):
         ]
         result = self.run_loop(replies, [1.0, 1.1, 1.2])
         self.assertTrue(result.success)
-        self.assertEqual(len(result.plans), 4)
+        # No round improves, so the loop stops at the plateau limit.
+        self.assertEqual(len(result.plans), PLATEAU_ROUNDS)
 
     def test_ollama_down_keeps_best_so_far(self):
         replies = ["EXPRESSION: x * (y + 1)", OllamaError("server down")]
