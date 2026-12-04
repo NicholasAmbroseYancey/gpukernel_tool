@@ -14,7 +14,7 @@ from kernel_writer import clean_output, save_kernel_source
 from ollama_client import OllamaError, generate
 from parser import ParseError, parse_expression
 from prompt_builder import fix_prompt
-from run_kernel import build_feedback, lint_code, run
+from run_kernel import RunResult, build_feedback, lint_code, run
 from triton_helpers import HELPERS
 
 
@@ -108,20 +108,67 @@ def build_kernel(expression: str, triton_expr: str | None = None) -> tuple[str, 
     return compile_from_triton_expr(triton_expr, expression)
 
 
-def execute_attempt(expression: str, kernel_code: str) -> tuple[bool, FailureFeedback | None]:
+def execute_attempt(
+    expression: str,
+    kernel_code: str,
+    *,
+    dtype: str = "float32",
+    size_sweep: bool = False,
+    isolated: bool = False,
+) -> tuple[bool, FailureFeedback | None]:
+    """Lint, run and verify one kernel. isolated=True (for kernels the LLM
+    shaped) runs it in a child process with time and memory limits."""
     lint_result = lint_code(kernel_code)
     if lint_result is not None:
         return False, build_feedback(expression, kernel_code, lint_result)
 
     save_kernel_source(kernel_code)
-    run_result = run(expression, kernel_code=kernel_code)
-    if run_result.success:
-        return True, None
+    run_result = _run_kernel(expression, kernel_code, dtype=dtype, isolated=isolated)
+    if not run_result.success:
+        return False, build_feedback(expression, kernel_code, run_result)
+    if size_sweep:
+        from benchmark import verify_size_sweep
 
-    return False, build_feedback(expression, kernel_code, run_result)
+        failed = verify_size_sweep(expression, dtype=dtype, isolated=isolated)
+        if failed:
+            return False, FailureFeedback(
+                stage="verify",
+                message=f"Output mismatch with PyTorch reference at n = {', '.join(f'{n:,}' for n in failed)}",
+                expression=expression,
+                kernel_code=kernel_code,
+                output_expr=extract_output_expr(kernel_code),
+            )
+    return True, None
 
 
-def run_pipeline(source: str, *, max_attempts: int = 3, use_llm: bool = True) -> PipelineResult:
+def _run_kernel(expression: str, kernel_code: str, *, dtype: str, isolated: bool) -> RunResult:
+    from sandbox import isolation_enabled, run_isolated
+
+    if not (isolated and isolation_enabled()):
+        return run(expression, kernel_code=kernel_code, dtype=dtype)
+    result = run_isolated(run, expression, kernel_code=kernel_code, dtype=dtype)
+    if result.ok:
+        return result.value
+    return RunResult(
+        success=False,
+        stage="runtime",
+        message=f"kernel {result.failure} in the sandbox: {result.message}",
+        exception_type=result.failure,
+    )
+
+
+def run_pipeline(
+    source: str,
+    *,
+    max_attempts: int = 3,
+    use_llm: bool = True,
+    dtype: str = "float32",
+    size_sweep: bool = False,
+) -> PipelineResult:
+    """Compile and verify source, asking the LLM to fix failures.
+
+    The kernel is checked at n = 1,024 in `dtype`; with size_sweep it must
+    also match at every size in config.VERIFY_SIZES before it counts."""
     try:
         multi = is_multi_output(source)
     except ParseError:
@@ -151,7 +198,10 @@ def run_pipeline(source: str, *, max_attempts: int = 3, use_llm: bool = True) ->
                 )
             else:
                 target = _verification_target(source, current_expression)
-                ok, last_feedback = execute_attempt(target, kernel_code)
+                # Attempt 1 is the compiler's own kernel; later ones follow an LLM fix.
+                ok, last_feedback = execute_attempt(
+                    target, kernel_code, dtype=dtype, size_sweep=size_sweep, isolated=attempt > 1
+                )
                 if ok:
                     return PipelineResult(
                         success=True,

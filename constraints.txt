@@ -1,0 +1,15 @@
+# Exact versions KernelForge was tested with (December 2026; RTX 4070 Laptop
+# GPU, driver 616.56, Python 3.13). requirements.txt says what is needed; this
+# file pins it, for reproducible installs:
+#
+#     pip install -r requirements.txt -c constraints.txt
+#
+# CI and the Dockerfile install with it. Review and bump these together, then
+# run the full test suite on a GPU, to pick up security and bug fixes.
+torch==2.11.0
+triton==3.6.0
+numpy==2.2.6
+requests==2.32.4
+matplotlib==3.11.0; python_version >= "3.11"
+matplotlib==3.10.9; python_version < "3.11"
+pytest==9.1.1

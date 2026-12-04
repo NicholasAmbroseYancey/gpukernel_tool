@@ -2,6 +2,9 @@ const expressionInput = document.getElementById('expression');
 const compileBtn = document.getElementById('compileBtn');
 const optimizeBtn = document.getElementById('optimizeBtn');
 const useLlmEl = document.getElementById('useLlm');
+const dtypeEl = document.getElementById('dtype');
+const analyticsBlock = document.getElementById('analyticsBlock');
+const analyticsList = document.getElementById('analyticsList');
 const unitBtn = document.getElementById('unitBtn');
 const kernelBtn = document.getElementById('kernelBtn');
 const copyBtn = document.getElementById('copyBtn');
@@ -219,10 +222,21 @@ function renderResults(result) {
   }
   if (bench) {
     meta.push(`n = ${Number(bench.n).toLocaleString()}`);
+    if (bench.dtype) meta.push(bench.dtype);
     if (bench.memory) meta.push(`Memory: ${bench.memory}`);
   }
   meta.push(`${result.use_llm ? 'LLM on' : 'LLM off'}, ${fmt(result.elapsed_s, 1)} s`);
   resultsMeta.textContent = meta.join('  ·  ');
+
+  // Roofline class, bandwidth, occupancy and per-output latency, as text lines.
+  analyticsList.replaceChildren();
+  const analytics = (bench && bench.analytics) || [];
+  analyticsBlock.hidden = analytics.length === 0;
+  analytics.forEach((line) => {
+    const li = document.createElement('li');
+    li.textContent = line;
+    analyticsList.appendChild(li);
+  });
 
   planList.replaceChildren();
   const plans = result.plans || [];
@@ -463,7 +477,7 @@ async function optimizeExpression() {
     const response = await fetch('/api/optimize', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ expression, use_llm: useLlm })
+      body: JSON.stringify({ expression, use_llm: useLlm, dtype: dtypeEl.value })
     });
 
     const result = await response.json();

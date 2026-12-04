@@ -1,0 +1,11 @@
+.git
+.github
+**/__pycache__
+.pytest_cache
+.venv
+venv
+reports
+reports_test
+kernels/*.py
+!kernels/__init__.py
+*.pyc

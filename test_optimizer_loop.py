@@ -47,6 +47,7 @@ class OptimizerLoopTest(unittest.TestCase):
         self.mocks["bench"].side_effect = [
             _bench(f"src{i}", ms) for i, ms in enumerate(timings)
         ]
+        kwargs.setdefault("candidates", 1)
         return run_ai_compiler("x * y + x", n=1024, max_rounds=len(replies), **kwargs)
 
     def test_faster_candidate_is_accepted(self):

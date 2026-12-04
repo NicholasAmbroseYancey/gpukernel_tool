@@ -84,6 +84,16 @@ Rules for your fix:
 """
 
 
+def _analytics_section(benchmark) -> str:
+    """Roofline, bandwidth and occupancy lines, when the benchmark has them."""
+    from analytics import KernelAnalytics
+
+    analytics = getattr(benchmark, "analytics", None)
+    if not isinstance(analytics, KernelAnalytics):
+        return ""
+    return "".join(f"  {line}\n" for line in analytics.summary_lines())
+
+
 def optimize_prompt(
     *,
     source: str,
@@ -117,7 +127,7 @@ Benchmark (n={benchmark.n:,}):
   speedup={benchmark.speedup:.2f}x
   best_block_size={benchmark.block_size}
   memory: {benchmark.memory.summary()}
-
+{_analytics_section(benchmark)}
 BLOCK_SIZE sweep:
 {sweep_text}
 

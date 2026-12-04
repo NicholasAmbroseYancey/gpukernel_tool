@@ -70,8 +70,11 @@ def _benchmark_payload(bench) -> dict[str, object]:
     except Exception:  # pragma: no cover - memory summary is optional
         memory = None
 
+    analytics = getattr(bench, "analytics", None)
     return {
         "n": bench.n,
+        "dtype": getattr(bench, "dtype", "float32"),
+        "analytics": analytics.summary_lines() if analytics is not None else [],
         "block_size": bench.block_size,
         "triton_ms": triton_ms,
         "pytorch_ms": _num(bench.pytorch_ms),
@@ -85,12 +88,12 @@ def _benchmark_payload(bench) -> dict[str, object]:
     }
 
 
-def _run_optimize(expression: str, *, use_llm: bool) -> dict[str, object]:
+def _run_optimize(expression: str, *, use_llm: bool, dtype: str = "float32") -> dict[str, object]:
     from ai_optimizer import run_ai_compiler
     from benchmark import verify_correctness
 
     started = time.perf_counter()
-    result = run_ai_compiler(expression, use_llm=use_llm)
+    result = run_ai_compiler(expression, use_llm=use_llm, dtype=dtype)
     elapsed = time.perf_counter() - started
 
     if not result.success:
@@ -104,7 +107,7 @@ def _run_optimize(expression: str, *, use_llm: bool) -> dict[str, object]:
     # could not run (for example no GPU), which is different from "wrong".
     try:
         correct: bool | None = bool(
-            verify_correctness(result.source, block_size=result.block_size)
+            verify_correctness(result.source, block_size=result.block_size, dtype=dtype)
         )
     except Exception:
         correct = None
@@ -119,6 +122,7 @@ def _run_optimize(expression: str, *, use_llm: bool) -> dict[str, object]:
         "correct": correct,
         "elapsed_s": round(elapsed, 2),
         "use_llm": use_llm,
+        "dtype": dtype,
         "benchmark": _benchmark_payload(result.benchmark) if result.benchmark else None,
         "plans": [
             {
@@ -262,13 +266,19 @@ class UiRequestHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "Expression is required."})
             return
         use_llm = bool(payload.get("use_llm", True))
+        dtype = str(payload.get("dtype", "float32"))
+        from launch import DTYPES
+
+        if dtype not in DTYPES:
+            self._send_json(400, {"error": f"dtype must be one of {', '.join(DTYPES)}."})
+            return
 
         if not _OPTIMIZE_LOCK.acquire(blocking=False):
             self._send_json(409, {"error": "Another optimize run is already in progress."})
             return
 
         try:
-            result = _run_optimize(expression, use_llm=use_llm)
+            result = _run_optimize(expression, use_llm=use_llm, dtype=dtype)
             self._send_json(200 if result.get("success") else 422, result)
         except Exception as exc:  # pragma: no cover - UI-only handler
             self._send_json(500, {"error": str(exc)})
@@ -309,10 +319,28 @@ class UiRequestHandler(BaseHTTPRequestHandler):
         return
 
 
-if __name__ == "__main__":
-    host = "127.0.0.1"
-    port = 8000
+def main(argv: list[str] | None = None) -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="KernelForge web UI")
+    parser.add_argument(
+        "--host",
+        default=os.getenv("KERNELFORGE_HOST", "127.0.0.1"),
+        help="Address to listen on (default 127.0.0.1, or $KERNELFORGE_HOST; the container uses 0.0.0.0)",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=int(os.getenv("KERNELFORGE_PORT", "8000")),
+        help="Port to listen on (default 8000, or $KERNELFORGE_PORT)",
+    )
+    args = parser.parse_args(argv)
+    host, port = args.host, args.port
     server = ThreadingHTTPServer((host, port), UiRequestHandler)
     print(f"UI server running at http://{host}:{port}")
     print("Use Ctrl+C to stop.")
     server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

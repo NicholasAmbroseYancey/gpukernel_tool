@@ -1,4 +1,11 @@
-"""Deterministic IR → Triton kernel generation."""
+"""Deterministic IR → Triton kernel generation.
+
+Kernels load x and y in whatever dtype they are stored in (float32, float16 or
+bfloat16), compute in float32, and tl.store rounds the result to the output
+buffer's dtype. Rounding once at the end, instead of after every operation, is
+what the reference does too (verify.reference), so the two agree to within one
+rounding of the output.
+"""
 
 import math
 
@@ -40,8 +47,8 @@ def kernel(x_ptr, y_ptr, out_ptr, n_elements, BLOCK_SIZE: tl.constexpr):
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
-    x = tl.load(x_ptr + offsets, mask=mask)
-    y = tl.load(y_ptr + offsets, mask=mask)
+    x = tl.load(x_ptr + offsets, mask=mask).to(tl.float32)
+    y = tl.load(y_ptr + offsets, mask=mask).to(tl.float32)
 
     out = {output_expr}
 
@@ -99,8 +106,8 @@ def kernel(x_ptr, y_ptr, {ptr_params}, n_elements, BLOCK_SIZE: tl.constexpr):
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
-    x = tl.load(x_ptr + offsets, mask=mask)
-    y = tl.load(y_ptr + offsets, mask=mask)
+    x = tl.load(x_ptr + offsets, mask=mask).to(tl.float32)
+    y = tl.load(y_ptr + offsets, mask=mask).to(tl.float32)
 
 {chr(10).join(body_lines)}
 

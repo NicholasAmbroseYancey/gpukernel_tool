@@ -1,0 +1,53 @@
+# One-command demonstration: `docker compose up --build`, then open
+# http://localhost:8000. Needs an NVIDIA GPU and the NVIDIA Container Toolkit.
+# The first start downloads the qwen2.5-coder:7b model (about 4.7 GB) into the
+# `ollama` volume; later starts reuse it.
+services:
+  ollama:
+    image: ollama/ollama:0.40.21
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+  ollama-pull:
+    image: ollama/ollama:0.40.21
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: ollama:11434
+    entrypoint: ["ollama", "pull", "qwen2.5-coder:7b"]
+    restart: "no"
+
+  kernelforge:
+    build: .
+    image: kernelforge:1.0.0
+    depends_on:
+      ollama-pull:
+        condition: service_completed_successfully
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      OLLAMA_URL: http://ollama:11434/api/chat
+      OLLAMA_MODEL: qwen2.5-coder:7b
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  ollama:

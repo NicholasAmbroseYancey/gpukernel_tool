@@ -18,7 +18,9 @@ Architecture (high level)
 - Self-correcting loop: [pipeline.py] performs compile → lint → run → (LLM fix) → retry for robust compilation.
 - AI optimizer: [ai_optimizer.py], [optimizer_plan.py], [prompt_builder.py], and [ollama_client.py] implement
   benchmarking and LLM-guided optimization rounds.
-- Benchmarks & reports: [benchmark.py] and [report.py] produce timing reports and speedup graphs.
+- Benchmarks & reports: [benchmark.py] and [report.py] produce timing reports and speedup graphs;
+  [analytics.py] adds the roofline class, bandwidth, theoretical occupancy and per-output latency.
+- Sandbox: [sandbox.py] verifies kernels the LLM shaped in a child process with time and memory limits.
 
 Architecture Diagram
 --------------------
@@ -49,10 +51,14 @@ flowchart LR
 
 Key entry points
 ----------------
-- CLI: `main.py` — interactive entry. Flags: `--benchmark`, `--optimize`, `--n`, `--no-llm`.
+- CLI: `main.py` — interactive entry. Flags: `--benchmark`, `--optimize`, `--n`, `--no-llm`, `--dtype`,
+  `--rounds`, `--candidates`.
+- Web UI: `python ui_server.py` (http://127.0.0.1:8000; `--host`/`--port` to change).
 - Programmatic:
-  - `pipeline.run_pipeline(source, use_llm=...)` — attempt to compile an expression and return a structured result.
-  - `ai_optimizer.run_ai_compiler(source, n=..., use_llm=...)` — full compile → benchmark → LLM-optimize flow.
+  - `pipeline.run_pipeline(source, use_llm=..., dtype=..., size_sweep=...)` — compile an expression and return a
+    structured result.
+  - `ai_optimizer.run_ai_compiler(source, n=..., use_llm=..., dtype=..., max_rounds=8, candidates=3)` — full
+    compile → benchmark → LLM-optimize flow.
 
 Requirements
 ------------
@@ -64,17 +70,14 @@ Requirements
 
 Quick start
 -----------
-1. Install dependencies (example):
+1. Install dependencies. `constraints.txt` pins the exact versions KernelForge was tested with:
 
 ```powershell
-python -m pip install -r requirements.txt
+python -m pip install torch==2.11.0 --index-url https://download.pytorch.org/whl/cu128
+python -m pip install -r requirements.txt -c constraints.txt
 ```
 
-If no `requirements.txt` exists, install manually:
-
-```powershell
-python -m pip install torch triton requests pytest
-```
+Or run everything in Docker (see "Docker" below): `docker compose up --build`.
 
 2. Ensure CUDA drivers are available and `torch.cuda.is_available()` is True.
 
@@ -100,10 +103,55 @@ out0 = x * y; out1 = x + y; out2 = x * y + sin(x)
 
 Flags
 -----
-- `--benchmark`: compile, verify, then run autotuned benchmark versus PyTorch.
-- `--optimize`: runs the AI optimizer flow (compile → benchmark → LLM rounds → rebenchmark).
-- `--n`: tensor size used for benchmarking (default in `config.py`).
+- `--benchmark`: compile, verify at every size in `config.VERIFY_SIZES` (1 to 2^24 elements), then run an
+  autotuned benchmark versus PyTorch. The report adds the roofline class (memory- or compute-bound), bandwidth as
+  a share of the GPU's peak, theoretical occupancy, and, for programs, each output's latency and the bottleneck.
+- `--optimize`: runs the AI optimizer flow (compile → benchmark → LLM rounds → rebenchmark). Each round asks for
+  `--candidates` plans (default 3; the first deterministic, the rest sampled) and keeps the fastest verified one;
+  it runs at most `--rounds` rounds (default 8) and stops early after 3 rounds without an improvement.
+- `--n`: tensor size used for benchmarking (default in `config.py`). When the inputs and outputs together fit in
+  the GPU's L2 cache they stay there between timed runs (the report says so), so use a larger `--n` to measure
+  DRAM bandwidth.
+- `--dtype {float32,float16,bfloat16}`: input and output dtype. Kernels load in this dtype, compute in float32
+  and round once when they store; reductions (`sum`, `max`, `min`) always return float32.
 - `--no-llm`: skip LLM calls (useful when Ollama not available).
+
+Verification tolerances
+-----------------------
+A kernel's output may differ from the PyTorch reference by an absolute 1e-3 (float32) or 4 ulps at 1.0
+(float16/bfloat16), plus a relative error that depends on the dtype and on the operations used
+(`verify.RTOL_ULPS_FLOAT32` / `RTOL_ULPS_HALF`). The table comes from measurements; after adding or changing an
+operation, run `python calibrate_tolerances.py` on a GPU and update it if the measured column is close to the
+allowed one.
+
+Sandbox
+-------
+Kernels the LLM shaped (optimizer candidates, and pipeline attempts after an LLM fix) are verified in a child
+process, so one that hangs, crashes or allocates too much is recorded as a failed candidate. Limits:
+`KERNELFORGE_RUN_TIMEOUT` (seconds, default 120), `KERNELFORGE_HOST_MEMORY_MB` (default 8192),
+`KERNELFORGE_GPU_MEMORY_FRACTION` (default 0.5). `KERNELFORGE_ISOLATE=0` turns this off.
+
+Docker
+------
+One command starts the web UI with Ollama and the `qwen2.5-coder:7b` model (downloaded on the first start, about
+4.7 GB):
+
+```bash
+docker compose up --build
+# then open http://localhost:8000
+```
+
+This needs an NVIDIA GPU and the [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
+(Docker Desktop on Windows with WSL 2 supports GPUs directly). Without a GPU the container stops with a message
+saying so. To run only the CLI in the image:
+
+```bash
+docker build -t kernelforge .
+docker run --rm -it --gpus all kernelforge python main.py --benchmark
+```
+
+`KERNELFORGE_ALLOW_CPU=1` runs the container on the CPU through Triton's interpreter (correctness only), which is
+how CI runs the test suite inside the image.
 
 Testing
 -------
@@ -139,8 +187,11 @@ Continuous integration
 
 1. **unit**: the mocked tests on Python 3.10 and 3.12, with CPU-only torch and no Triton.
 2. **kernels**: the kernel tests on the CPU via `TRITON_INTERPRET=1`.
+3. **container**: builds the Docker image (CPU-only PyTorch), checks it refuses to start without a GPU, and runs
+   the tests inside it.
 
-Both jobs also fail if tests leave the working tree dirty. Benchmarks aren't run in CI; run
+All installs use the pinned versions in `constraints.txt`. The first two jobs also fail if tests leave the
+working tree dirty. Benchmarks aren't run in CI; run
 `python -m pytest -m gpu` on a machine with a GPU when you change performance-related code.
 
 The interpreter misses some failures that only show up when Triton compiles for a real GPU, so also run the

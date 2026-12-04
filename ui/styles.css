@@ -749,3 +749,15 @@ button.chip:hover:not(:disabled) {
     transition: none;
   }
 }
+
+label.check select {
+  margin-left: 0.5rem;
+}
+
+.analytics-list {
+  margin: 0 0 1rem;
+  padding-left: 1.2rem;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.85rem;
+  line-height: 1.5;
+}

@@ -100,7 +100,7 @@ class TestLoopFeedsHistory(unittest.TestCase):
     def prompts(self, replies, timings):
         self.mocks["llm"].side_effect = replies
         self.mocks["bench"].side_effect = [_bench(ms) for ms in timings]
-        run_ai_compiler("x * y + x", n=1024, max_rounds=len(replies))
+        run_ai_compiler("x * y + x", n=1024, max_rounds=len(replies), candidates=1)
         return [call.args[0] for call in self.mocks["llm"].call_args_list]
 
     def test_first_round_has_no_history(self):

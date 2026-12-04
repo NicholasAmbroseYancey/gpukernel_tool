@@ -8,12 +8,15 @@ from dataclasses import dataclass, field
 import torch
 
 from compiler import compile_program, is_multi_output, output_reduction
+from analytics import KernelAnalytics, OutputLatency, analyze
 from config import (
     BENCHMARK_REPEATS,
     BENCHMARK_WARMUP,
     BLOCK_SIZE_CANDIDATES,
     DEFAULT_BLOCK_SIZE,
     DEFAULT_N,
+    VERIFY_SIZES,
+    VERIFY_SIZES_INTERPRETER,
 )
 from evaluator import evaluate_ir, evaluate_multi
 from ir import ast_to_ir
@@ -25,9 +28,12 @@ from launch import (
     make_multi_tensors,
     make_single_output,
     make_single_tensors,
+    resolve_dtype,
 )
-from parser import parse_expression
+from parser import parse_expression, parse_program
 from kernel_writer import save_kernel_source
+
+KERNEL_PATH = "kernels/kernel.py"
 
 
 @dataclass
@@ -64,10 +70,12 @@ class BenchmarkReport:
     memory: MemoryStats
     block_size_sweep: list[BlockSizeResult] = field(default_factory=list)
     multi: bool = False
+    dtype: str = "float32"
+    analytics: KernelAnalytics | None = None
 
     def summary(self) -> str:
         lines = [
-            f"n={self.n:,}  block_size={self.block_size}",
+            f"n={self.n:,}  dtype={self.dtype}  block_size={self.block_size}",
             f"triton={self.triton_ms:.4f} ms  pytorch={self.pytorch_ms:.4f} ms  speedup={self.speedup:.2f}x",
             f"memory: {self.memory.summary()}",
             f"throughput: {self.n / (self.triton_ms / 1000) / 1e6:.2f} Melem/s",
@@ -75,6 +83,8 @@ class BenchmarkReport:
         if self.block_size_sweep:
             best = min(self.block_size_sweep, key=lambda item: item.median_ms)
             lines.append(f"autotune best: block_size={best.block_size} ({best.median_ms:.4f} ms)")
+        if self.analytics is not None:
+            lines.extend(self.analytics.summary_lines())
         return "\n".join(lines)
 
 
@@ -148,12 +158,12 @@ def benchmark_triton(
 
     if multi:
         if outputs is None or program is None:
-            x, y, outputs, program = make_multi_tensors(source, n=x.numel())
+            x, y, outputs, program = make_multi_tensors(source, n=x.numel(), dtype=x.dtype)
 
         def run_kernel():
             launch_multi(kernel, x, y, outputs, program, block_size=block_size)
     else:
-        out = make_single_output(source, x.numel(), device=x.device)
+        out = make_single_output(source, x.numel(), device=x.device, dtype=x.dtype)
 
         def run_kernel():
             launch_single(kernel, x, y, out, block_size=block_size)
@@ -172,7 +182,7 @@ def autotune_block_size(
     multi = is_multi_output(source)
     outputs = program = None
     if multi:
-        _, _, outputs, program = make_multi_tensors(source, n=x.numel())
+        _, _, outputs, program = make_multi_tensors(source, n=x.numel(), dtype=x.dtype)
 
     sweep: list[BlockSizeResult] = []
     for block_size in candidates:
@@ -208,20 +218,24 @@ def run_benchmark(
     n: int = DEFAULT_N,
     autotune: bool = True,
     block_size: int | None = None,
+    dtype=None,
+    analytics: bool = True,
 ) -> BenchmarkReport:
     if not _cuda_available():
         raise RuntimeError("CUDA is not available")
 
+    torch_dtype = resolve_dtype(dtype)
     multi = is_multi_output(source)
     if multi:
-        x, y, outputs, program = make_multi_tensors(source, n=n)
+        x, y, outputs, program = make_multi_tensors(source, n=n, dtype=torch_dtype)
         num_outputs = sum(out.numel() == n for out in outputs.values())
     else:
-        x, y, _ = make_single_tensors(n=n)
+        x, y, _ = make_single_tensors(n=n, dtype=torch_dtype)
         outputs = program = None
         num_outputs = int(output_reduction(source) is None)
 
-    mem = estimate_memory(n, num_outputs=num_outputs)
+    elem_size = torch.empty((), dtype=torch_dtype).element_size()
+    mem = estimate_memory(n, num_outputs=num_outputs, elem_size=elem_size)
 
     sweep: list[BlockSizeResult] = []
     if autotune and block_size is None:
@@ -229,13 +243,15 @@ def run_benchmark(
     else:
         block_size = block_size or DEFAULT_BLOCK_SIZE
 
+    compiled = []
+
     def peak_launch():
         kernel = load_kernel()
         if multi:
-            launch_multi(kernel, x, y, outputs, program, block_size=block_size)
+            compiled.append(launch_multi(kernel, x, y, outputs, program, block_size=block_size))
         else:
-            out = make_single_output(source, n, device=x.device)
-            launch_single(kernel, x, y, out, block_size=block_size)
+            out = make_single_output(source, n, device=x.device, dtype=torch_dtype)
+            compiled.append(launch_single(kernel, x, y, out, block_size=block_size))
 
     mem.peak_bytes = max(mem.peak_bytes, _measure_peak(peak_launch))
 
@@ -253,6 +269,18 @@ def run_benchmark(
     if autotune and not sweep:
         _, sweep = autotune_block_size(source, x, y)
 
+    kernel_analytics = None
+    if analytics:
+        per_output = _per_output_latency(source, x, y, block_size=block_size) if multi else []
+        kernel_analytics = analyze(
+            source,
+            n=n,
+            triton_ms=triton_ms,
+            bytes_moved=mem.io_bytes,
+            compiled=compiled[-1] if compiled else None,
+            per_output=per_output,
+        )
+
     return BenchmarkReport(
         source=source,
         n=n,
@@ -263,7 +291,33 @@ def run_benchmark(
         memory=mem,
         block_size_sweep=sweep,
         multi=multi,
+        dtype=str(torch_dtype).removeprefix("torch."),
+        analytics=kernel_analytics,
     )
+
+
+def _per_output_latency(source: str, x, y, *, block_size: int) -> list[OutputLatency]:
+    """Time each output of a program as its own kernel, to find the slowest.
+
+    The fused kernel computes shared subexpressions once, so it is usually
+    faster than these times added up. The kernel file is restored afterwards."""
+    from compiler import compile_expression
+
+    with open(KERNEL_PATH, encoding="utf-8") as handle:
+        original = handle.read()
+    results: list[OutputLatency] = []
+    try:
+        for name, expression in parse_program(source):
+            try:
+                code, _ = compile_expression(expression)
+                save_kernel_source(code)
+                ms = benchmark_triton(expression, x, y, block_size=block_size)
+            except Exception:
+                continue  # an output that cannot run alone is left out
+            results.append(OutputLatency(name=name, expression=expression.strip(), ms=ms))
+    finally:
+        save_kernel_source(original)
+    return results
 
 
 def benchmark_triton_code(
@@ -368,7 +422,33 @@ def run_comparative_benchmark(
     )
 
 
-def verify_correctness(source: str, *, n: int = 1024, block_size: int = DEFAULT_BLOCK_SIZE) -> bool:
+def verify_correctness(
+    source: str,
+    *,
+    n: int = 1024,
+    block_size: int = DEFAULT_BLOCK_SIZE,
+    dtype=None,
+    sizes: list[int] | None = None,
+    isolated: bool = False,
+) -> bool:
+    """Run the saved kernel and check it against PyTorch at n (or at every
+    size in `sizes`). With isolated=True it runs in a child process with time
+    and memory limits (see sandbox.py), so a kernel that hangs or crashes
+    counts as failed instead of taking the tool down."""
+    sizes = list(sizes) if sizes else [n]
+    if isolated:
+        from sandbox import isolation_enabled, run_isolated
+
+        if isolation_enabled():
+            result = run_isolated(_verify_in_process, source, sizes, block_size, resolve_dtype(dtype))
+            if not result.ok:
+                print(f"  verification {result.failure}: {result.message.splitlines()[0] if result.message else ''}")
+                return False
+            return bool(result.value)
+    return _verify_in_process(source, sizes, block_size, resolve_dtype(dtype))
+
+
+def _verify_in_process(source: str, sizes: list[int], block_size: int, dtype) -> bool:
     if kernel_device() is None:
         return False
 
@@ -376,11 +456,39 @@ def verify_correctness(source: str, *, n: int = 1024, block_size: int = DEFAULT_
 
     multi = is_multi_output(source)
     kernel = load_kernel()
-    if multi:
-        x, y, outputs, program = make_multi_tensors(source, n=n)
-        launch_multi(kernel, x, y, outputs, program, block_size=block_size)
-        return check_multi(x, y, outputs, source)
+    for n in sizes:
+        if multi:
+            x, y, outputs, program = make_multi_tensors(source, n=n, dtype=dtype)
+            launch_multi(kernel, x, y, outputs, program, block_size=block_size)
+            ok = check_multi(x, y, outputs, source)
+        else:
+            x, y, out = make_single_tensors(n=n, source=source, dtype=dtype)
+            launch_single(kernel, x, y, out, block_size=block_size)
+            ok = check(x, y, out, source)
+        if not ok:
+            return False
+    return True
 
-    x, y, out = make_single_tensors(n=n, source=source)
-    launch_single(kernel, x, y, out, block_size=block_size)
-    return check(x, y, out, source)
+
+def default_verify_sizes() -> list[int]:
+    return VERIFY_SIZES_INTERPRETER if kernel_device() == "cpu" else VERIFY_SIZES
+
+
+def verify_size_sweep(
+    source: str,
+    *,
+    block_size: int = DEFAULT_BLOCK_SIZE,
+    dtype=None,
+    sizes: list[int] | None = None,
+    isolated: bool = False,
+) -> list[int]:
+    """Verify the saved kernel at every size in the sweep; return the sizes
+    that failed (empty when it is correct everywhere)."""
+    sizes = sizes or default_verify_sizes()
+    if isolated and verify_correctness(source, block_size=block_size, dtype=dtype, sizes=sizes, isolated=True):
+        return []
+    return [
+        n
+        for n in sizes
+        if not verify_correctness(source, n=n, block_size=block_size, dtype=dtype)
+    ]
