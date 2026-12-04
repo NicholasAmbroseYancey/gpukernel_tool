@@ -85,6 +85,23 @@ SINGLE_EXPRESSIONS = [
     "x + 0 ** -1",
     # Out-of-range constants are inf in float32, as in the reference.
     "x * 1e39",
+    # Comparisons store their mask as 1.0 / 0.0.
+    "x > y",
+    "x >= y",
+    "x < y",
+    "x <= 0",
+    "x != y",
+    "x * 2 > y + 1",
+    "where(x > y, x, y)",
+    "where(x > 0, x, 0)",
+    "where(x <= y, sin(x), cos(y))",
+    "where(x <= 0, -x, x)",
+    "where(x > 0, where(y > 0, 1, 2), 3) * x",
+    # log(x) is NaN where x <= 0, but where() never selects it there.
+    "where(x > 0, log(x), 0)",
+    # NaN compares false, so NaN conditions pick the second branch.
+    "where(log(x) > 0, x, y)",
+    "sum(where(x > 0, x, 0))",
 ]
 
 MULTI_PROGRAMS = [
@@ -94,6 +111,12 @@ MULTI_PROGRAMS = [
     "out0 = x ** 2; out1 = (abs(x) + 1) ** y",
     "out0 = x * y; out1 = sum(x * y); out2 = max(x * y)",
     "out0 = log(x); out1 = max(log(x)); out2 = min(sqrt(y))",
+    "out0 = where(x > y, x, y); out1 = x + y",
+    # The shared x > y becomes a mask temp, stored as 1.0 / 0.0 by out0.
+    "out0 = x > y; out1 = where(x > y, x, y)",
+    "out0 = where(x * y > 0, x * y, 0); out1 = x * y + 1",
+    # Fusion's x * y temp is dead once sin(x * y) is a temp, and is removed.
+    "out0 = sin(x * y); out1 = cos(sin(x * y))",
 ]
 
 
@@ -220,6 +243,19 @@ def test_division_is_correctly_rounded():
     y = x * (1 + torch.rand_like(x) * 1e-6)
     assert torch.equal(_run_on("x / y", x, y), x / y)
     assert not _run_on("asin(x / y)", x, y).isnan().any()
+
+
+def test_comparisons_handle_nan_and_signed_zero():
+    nan = float("nan")
+    x = torch.tensor([1.0, 2.0, nan, 0.0, -0.0, nan, 3.0], device=kernel_device())
+    y = torch.tensor([1.0, 3.0, nan, -0.0, 0.0, 1.0, 2.0], device=kernel_device())
+    for source, expected in [
+        ("x == y", x == y),
+        ("x != y", x != y),
+        ("x <= y", x <= y),
+        ("x > y", x > y),
+    ]:
+        assert torch.equal(_run_on(source, x, y), expected.to(x.dtype)), source
 
 
 def test_asin_acos_full_domain():

@@ -5,10 +5,21 @@ import unittest
 
 import torch
 
-from compiler import compile_expression, compile_program, is_multi_output
+from compiler import compile_expression, compile_program, is_multi_output, lower_program
 from evaluator import evaluate_multi
-from fusion import fuse_outputs
-from ir import IRBinOp, IRCall, IRVar, ast_to_ir, expr_to_ir
+from fusion import eliminate_dead_temps, fuse_outputs
+from ir import (
+    IRBinOp,
+    IRCall,
+    IRCompare,
+    IRConst,
+    IRSelect,
+    IRVar,
+    ast_to_ir,
+    build_multi_program,
+    expr_to_ir,
+    reachable_temps,
+)
 from kernel_gen import generate_multi_kernel
 from parser import parse_expression
 from rewrite import preprocess_source, rewrite_ast
@@ -69,6 +80,75 @@ class TestFusion(unittest.TestCase):
         self.assertIn("out0_ptr", code)
         self.assertIn("tl.store(out1_ptr", code)
 
+    def test_shared_comparison_becomes_temp(self):
+        _, program = compile_program("out0 = x > y; out1 = where(x > y, x, y)")
+        self.assertEqual([(t.name, t.expr) for t in program.temps], [("_t0", IRCompare(">", IRVar("x"), IRVar("y")))])
+        self.assertEqual(program.outputs[1].expr, IRSelect(IRVar("_t0"), IRVar("x"), IRVar("y")))
+
+    def test_fusion_looks_inside_where(self):
+        code, program = compile_program("out0 = where(x * y > 0, x * y, 0); out1 = x * y + 1")
+        xy = IRBinOp("*", IRVar("x"), IRVar("y"))
+        self.assertEqual([(t.name, t.expr) for t in program.temps], [("_t0", xy)])
+        self.assertEqual(
+            program.outputs[0].expr,
+            IRSelect(IRCompare(">", IRVar("_t0"), IRConst(0.0)), IRVar("_t0"), IRConst(0.0)),
+        )
+        self.assertIn("out0 = tl.where((_t0 > 0.0), _t0, 0.0)", code)
+
+
+def _sin(expr):
+    return IRCall("sin", (expr,))
+
+
+class TestDeadTempElimination(unittest.TestCase):
+    XY = IRBinOp("*", IRVar("x"), IRVar("y"))
+
+    def test_fusion_temp_used_only_inside_another_temp_is_removed(self):
+        # x * y repeats only inside the repeated sin(x * y), so once sin(x * y)
+        # is _t0, nothing reads the x * y temp.
+        source = "out0 = sin(x * y); out1 = cos(sin(x * y))"
+        self.assertEqual([t.name for t in lower_program(source).temps], ["_t0", "_t1"])
+        code, program = compile_program(source)
+        self.assertEqual([(t.name, t.expr) for t in program.temps], [("_t0", _sin(self.XY))])
+        self.assertNotIn("_t1", code)
+
+    def test_temps_reached_through_other_temps_are_kept_in_order(self):
+        program = build_multi_program(
+            [("out0", IRBinOp("+", IRVar("_t1"), IRConst(1.0)))],
+            [
+                ("_t0", self.XY),
+                ("_t1", _sin(IRVar("_t0"))),             # live: out0 reads it
+                ("_t2", IRBinOp("+", IRVar("x"), IRVar("y"))),  # dead
+                ("_t3", _sin(IRVar("_t2"))),             # dead, and reads a dead temp
+            ],
+        )
+        live = eliminate_dead_temps(program)
+        self.assertEqual([t.name for t in live.temps], ["_t0", "_t1"])
+        self.assertEqual(live.outputs, program.outputs)
+
+    def test_program_with_only_live_temps_is_unchanged(self):
+        _, program = compile_program("out0 = x * y; out1 = x * y + sin(x)")
+        self.assertEqual(eliminate_dead_temps(program), program)
+
+    def test_inputs_only_read_by_dead_temps_are_dropped(self):
+        program = build_multi_program([("out0", IRVar("x"))], [("_t0", IRBinOp("*", IRVar("y"), IRConst(2.0)))])
+        self.assertEqual(eliminate_dead_temps(program).inputs, frozenset({"x"}))
+
+    def test_outputs_are_unchanged(self):
+        x = torch.randn(64)
+        y = torch.randn(64)
+        source = "out0 = sin(x * y); out1 = cos(sin(x * y)); out2 = where(x > y, sin(x * y), y)"
+        before = evaluate_multi(lower_program(source), {"x": x, "y": y})
+        after = evaluate_multi(eliminate_dead_temps(lower_program(source)), {"x": x, "y": y})
+        self.assertEqual(before.keys(), after.keys())
+        for name in before:
+            self.assertTrue(torch.equal(before[name], after[name]), name)
+
+    def test_reachable_temps_follows_chains(self):
+        temps = {"_t0": self.XY, "_t1": _sin(IRVar("_t0")), "_t2": IRVar("y")}
+        self.assertEqual(reachable_temps([IRVar("_t1")], temps), {"_t0", "_t1"})
+        self.assertEqual(reachable_temps([IRVar("x")], temps), set())
+
 
 class TestMultiOutput(unittest.TestCase):
     def test_semicolon_program(self):
@@ -86,6 +166,21 @@ class TestMultiOutput(unittest.TestCase):
         self.assertTrue(torch.allclose(outputs["out0"], x * y))
         self.assertTrue(torch.allclose(outputs["out1"], x + y))
         self.assertTrue(torch.allclose(outputs["out2"], x * y + torch.sin(x)))
+
+    def test_evaluate_multi_with_select(self):
+        x = torch.randn(64)
+        y = torch.randn(64)
+        for source, expected in [
+            ("out0 = where(x > y, x, y); out1 = x + y", {"out0": torch.maximum(x, y), "out1": x + y}),
+            # The shared comparison temp is a bool mask; out0 is stored as 1.0 / 0.0.
+            ("out0 = x > y; out1 = where(x > y, x, y)", {"out0": (x > y).float(), "out1": torch.maximum(x, y)}),
+        ]:
+            with self.subTest(source=source):
+                _, program = compile_program(source)
+                outputs = evaluate_multi(program, {"x": x, "y": y})
+                for name, value in expected.items():
+                    self.assertEqual(outputs[name].dtype, x.dtype)
+                    self.assertTrue(torch.equal(outputs[name], value), name)
 
     def test_auto_output_names(self):
         code, program = compile_program("x * y; x + y")

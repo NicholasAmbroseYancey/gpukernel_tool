@@ -5,8 +5,10 @@ from unittest.mock import patch
 
 from ai_optimizer import run_ai_compiler
 from benchmark import BenchmarkReport, estimate_memory
+from feedback import FailureFeedback
+from ir_analysis import analyze_source
 from pipeline import PipelineResult
-from prompt_builder import MAX_HISTORY, OUTCOME_REASONS, PlanAttempt, optimize_prompt
+from prompt_builder import MAX_HISTORY, OUTCOME_REASONS, PlanAttempt, fix_prompt, optimize_prompt
 
 
 def _bench(triton_ms=1.0, block_size=256):
@@ -62,6 +64,20 @@ class TestOptimizePromptHistory(unittest.TestCase):
         line = PlanAttempt(1, "x" * 500, "invalid").to_prompt_line()
         self.assertLess(len(line), 300)
         self.assertIn("...", line)
+
+
+class TestPromptDescribesLanguage(unittest.TestCase):
+    def test_prompts_mention_comparisons_and_where(self):
+        feedback = FailureFeedback(stage="verify", message="mismatch", expression="x > y", kernel_code="")
+        for prompt in [_prompt(), fix_prompt(feedback)]:
+            self.assertIn("where", prompt.split("functions:", 1)[1].splitlines()[0])
+            self.assertIn("where(x > y, x, y)", prompt)
+
+    def test_optimize_prompt_carries_ir_analysis(self):
+        summary = analyze_source("out0 = where(x > y, x * y, y); out1 = x * y")
+        prompt = optimize_prompt(source="...", benchmark=_bench(), ir_summary=summary, round_idx=1)
+        self.assertIn("IR analysis:\n" + summary, prompt)
+        self.assertIn("_t0 <- x, y  [used by: out0, out1]", prompt)
 
 
 class TestLoopFeedsHistory(unittest.TestCase):
