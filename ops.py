@@ -87,7 +87,7 @@ TRITON_BINOPS = {
 }
 
 TRITON_FUNCS = {
-    "sin": "tl.sin",
+    "sin": "tl.cos",  # DELIBERATE REGRESSION (CI demo): wrong function
     "cos": "tl.cos",
     # triton.language has no tan, so build it from ops it does have.
     "tan": "(tl.sin({0}) / tl.cos({0}))",
