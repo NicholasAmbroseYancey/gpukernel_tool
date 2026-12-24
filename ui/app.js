@@ -11,6 +11,7 @@ const copyBtn = document.getElementById('copyBtn');
 const chipsEl = document.getElementById('chips');
 const statusEl = document.getElementById('status');
 const kernelOutputEl = document.getElementById('kernelOutput');
+const kernelUpdatingEl = document.getElementById('kernelUpdating');
 const testOutputEl = document.getElementById('testOutput');
 const testBadgeEl = document.getElementById('testBadge');
 
@@ -30,6 +31,7 @@ const resultsMeta = document.getElementById('resultsMeta');
 const planList = document.getElementById('planList');
 const sweepBody = document.getElementById('sweepBody');
 const referencePanel = document.getElementById('referencePanel');
+const referenceUpdatingEl = document.getElementById('referenceUpdating');
 const referenceExpression = document.getElementById('referenceExpression');
 const referenceTableWrap = document.getElementById('referenceTableWrap');
 const referenceHead = document.getElementById('referenceHead');
@@ -64,6 +66,19 @@ function saveExpression(expression) {
 function setStatus(message, kind = 'neutral') {
   statusEl.textContent = message;
   statusEl.className = `status ${kind}`;
+  statusEl.setAttribute('aria-busy', String(kind === 'loading'));
+}
+
+function setKernelUpdating(isUpdating) {
+  kernelUpdatingEl.hidden = !isUpdating;
+  kernelOutputEl.setAttribute('aria-busy', String(isUpdating));
+  copyBtn.disabled = isUpdating || !lastKernelText;
+}
+
+function setReferenceUpdating(isUpdating) {
+  referenceUpdatingEl.hidden = !isUpdating;
+  referencePanel.setAttribute('aria-busy', String(isUpdating));
+  referencePanel.classList.toggle('is-updating', isUpdating);
 }
 
 // Disable every action button while a request is running so a second click
@@ -89,6 +104,7 @@ function setTestBadge(kind, text) {
 // Show a compiled kernel with line numbers. Copy uses the raw text.
 function renderKernel(text) {
   lastKernelText = text;
+  setKernelUpdating(false);
   kernelOutputEl.classList.remove('kernel-error');
   kernelOutputEl.classList.add('numbered');
 
@@ -101,16 +117,15 @@ function renderKernel(text) {
       return span;
     })
   );
-  copyBtn.disabled = false;
 }
 
 // Show a plain message (placeholder or error) with no line numbers.
 function renderKernelMessage(message, isError = false) {
   lastKernelText = '';
+  setKernelUpdating(false);
   kernelOutputEl.classList.remove('numbered');
   kernelOutputEl.classList.toggle('kernel-error', isError);
   kernelOutputEl.textContent = message;
-  copyBtn.disabled = true;
 }
 
 function flashCopyLabel(label) {
@@ -360,9 +375,11 @@ function renderReferenceResults(expression, result) {
   referenceExpression.textContent = expression;
   referenceTableWrap.hidden = false;
   referencePanel.hidden = false;
+  setReferenceUpdating(false);
 }
 
 function clearReferenceResults() {
+  setReferenceUpdating(false);
   referencePanel.hidden = true;
   referenceExpression.textContent = '';
   referenceHead.replaceChildren();
@@ -382,16 +399,18 @@ async function compileExpression() {
 
   const expression = expressionInput.value.trim();
   const requestId = ++compileRequestId;
-  clearReferenceResults();
   if (!expression) {
+    clearReferenceResults();
     renderKernelMessage('Enter an expression to compile.');
     setStatus('Please enter an expression first.', 'error');
     return;
   }
 
   setBusy(true, compileBtn);
-  renderKernelMessage('Compiling expression...');
-  setStatus('Compiling expression...', 'neutral');
+  setReferenceUpdating(!referencePanel.hidden);
+  if (!lastKernelText) renderKernelMessage('Compiling expression...');
+  setKernelUpdating(true);
+  setStatus('Compiling expression...', 'loading');
 
   try {
     const response = await fetch('/api/compile', {
@@ -415,7 +434,7 @@ async function compileExpression() {
       renderKernelMessage('No kernel generated.');
     }
     saveExpression(compiledExpression);
-    setStatus('Compiled. Calculating PyTorch CPU reference...', 'neutral');
+    setStatus('Compiled. Calculating PyTorch CPU reference...', 'loading');
 
     try {
       const referenceResponse = await fetch('/api/reference', {
@@ -446,9 +465,11 @@ async function compileExpression() {
     }
   } catch (error) {
     if (requestId !== compileRequestId) return;
+    clearReferenceResults();
     renderKernelMessage(`Error: ${error.message}`, true);
     setStatus(error.message, 'error');
   } finally {
+    if (requestId === compileRequestId) setReferenceUpdating(false);
     setBusy(false);
   }
 }
@@ -466,11 +487,12 @@ async function optimizeExpression() {
 
   const useLlm = useLlmEl.checked;
   setBusy(true, optimizeBtn);
+  if (lastKernelText) setKernelUpdating(true);
   setStatus(
     useLlm
       ? 'Optimizing: LLM rounds plus benchmarks, this can take a few minutes...'
       : 'Benchmarking (LLM off)...',
-    'neutral'
+    'loading'
   );
 
   try {
@@ -501,6 +523,7 @@ async function optimizeExpression() {
   } catch (error) {
     setStatus(error.message, 'error');
   } finally {
+    setKernelUpdating(false);
     setBusy(false);
   }
 }
@@ -509,7 +532,8 @@ async function runTests(mode, triggerBtn) {
   if (busy) return;
 
   setBusy(true, triggerBtn);
-  setStatus(`Running ${mode} tests...`, 'neutral');
+  document.getElementById('testDetails').open = true;
+  setStatus(`Running ${mode} tests...`, 'loading');
   setTestBadge('running', 'Running...');
 
   try {
